@@ -98,18 +98,21 @@ def run_search(
     history: List[List[int]],
     danger: List[List[int]],
     max_depth_limit: int = 0,
-) -> Tuple[List[List[int]], int, int, int]:
+) -> Tuple[List[List[int]], int, int, int, float]:
     algo = (algo or "A_STAR").upper()
     counter = itertools.count()
 
     order = list(DIRS4)
     random.shuffle(order)
 
+    # Aktifkan history penalty kecuali untuk varian A_STAR_NO_HISTORY
+    use_history_penalty = algo not in {"A_STAR_NO_HISTORY", "A*_NO_HISTORY"}
     history_weights: Dict[Tuple[int, int], float] = {}
-    for idx, pos in enumerate(history):
-        if len(pos) >= 2:
-            key = (pos[0], pos[1])
-            history_weights[key] = history_weights.get(key, 0.0) + 0.65 + (idx * 0.05)
+    if use_history_penalty:
+        for idx, pos in enumerate(history):
+            if len(pos) >= 2:
+                key = (pos[0], pos[1])
+                history_weights[key] = history_weights.get(key, 0.0) + 0.65 + (idx * 0.05)
 
     danger_cells: Set[Tuple[int, int]] = {
         (pos[0], pos[1]) for pos in danger if len(pos) >= 2
@@ -117,6 +120,7 @@ def run_search(
 
     came_from: Dict[Tuple[int, int], Tuple[int, int]] = {}
     depth_from: Dict[Tuple[int, int], int] = {start: 0}
+    g_score: Dict[Tuple[int, int], float] = {start: 0.0}
 
     nodes_explored = 0
     max_depth = 0
@@ -149,22 +153,28 @@ def run_search(
             update_fallback(curr, curr_depth, float(curr_depth), use_cost=False)
             if curr == target:
                 path = reconstruct_path(came_from, start, target)
-                return path, nodes_explored, max_depth, max(0, len(path) - 1)
+                return (
+                    path,
+                    nodes_explored,
+                    max_depth,
+                    max(0, len(path) - 1),
+                    round(g_score.get(target, 0.0), 2),
+                )
             if max_depth_limit > 0 and curr_depth >= max_depth_limit:
                 continue
-            for nxt, _ in get_neighbors(
+            for nxt, cost in get_neighbors(
                 curr, grid, history_weights, danger_cells, order
             ):
                 if nxt not in visited:
                     visited.add(nxt)
                     came_from[nxt] = curr
                     depth_from[nxt] = curr_depth + 1
+                    g_score[nxt] = g_score[curr] + cost
                     queue.append(nxt)
 
     # 2. UCS: Uniform-Cost Search dengan batas kedalaman
     elif algo == "UCS":
         pq = [(0.0, next(counter), start)]
-        g_score = {start: 0.0}
         while pq:
             curr_g, _, curr = heapq.heappop(pq)
             if curr_g > g_score.get(curr, float("inf")):
@@ -175,7 +185,13 @@ def run_search(
             update_fallback(curr, curr_depth, curr_g, use_cost=True)
             if curr == target:
                 path = reconstruct_path(came_from, start, target)
-                return path, nodes_explored, max_depth, max(0, len(path) - 1)
+                return (
+                    path,
+                    nodes_explored,
+                    max_depth,
+                    max(0, len(path) - 1),
+                    round(curr_g, 2),
+                )
             if max_depth_limit > 0 and curr_depth >= max_depth_limit:
                 continue
             for nxt, cost in get_neighbors(
@@ -191,7 +207,6 @@ def run_search(
     # 3. DIJKSTRA: Shortest-path tree terbatas pada kedalaman max_depth_limit
     elif algo == "DIJKSTRA":
         pq = [(0.0, next(counter), start)]
-        g_score = {start: 0.0}
         while pq:
             curr_g, _, curr = heapq.heappop(pq)
             if curr_g > g_score.get(curr, float("inf")):
@@ -202,7 +217,13 @@ def run_search(
             update_fallback(curr, curr_depth, curr_g, use_cost=True)
             if curr == target:
                 path = reconstruct_path(came_from, start, target)
-                return path, nodes_explored, max_depth, max(0, len(path) - 1)
+                return (
+                    path,
+                    nodes_explored,
+                    max_depth,
+                    max(0, len(path) - 1),
+                    round(curr_g, 2),
+                )
             if max_depth_limit > 0 and curr_depth >= max_depth_limit:
                 continue
             for nxt, cost in get_neighbors(
@@ -216,7 +237,13 @@ def run_search(
                     heapq.heappush(pq, (new_g, next(counter), nxt))
         if target in came_from:
             path = reconstruct_path(came_from, start, target)
-            return path, nodes_explored, max_depth, max(0, len(path) - 1)
+            return (
+                path,
+                nodes_explored,
+                max_depth,
+                max(0, len(path) - 1),
+                round(g_score.get(target, 0.0), 2),
+            )
 
     # 4. GBFS: Pure heuristic f(n) = h(n) dengan batas kedalaman
     elif algo == "GBFS":
@@ -230,23 +257,30 @@ def run_search(
             update_fallback(curr, curr_depth, 0.0, use_cost=False)
             if curr == target:
                 path = reconstruct_path(came_from, start, target)
-                return path, nodes_explored, max_depth, max(0, len(path) - 1)
+                return (
+                    path,
+                    nodes_explored,
+                    max_depth,
+                    max(0, len(path) - 1),
+                    round(g_score.get(target, 0.0), 2),
+                )
             if max_depth_limit > 0 and curr_depth >= max_depth_limit:
                 continue
-            for nxt, _ in get_neighbors(
+            for nxt, cost in get_neighbors(
                 curr, grid, history_weights, danger_cells, order
             ):
                 if nxt not in visited:
                     visited.add(nxt)
                     came_from[nxt] = curr
                     depth_from[nxt] = curr_depth + 1
+                    g_score[nxt] = g_score[curr] + cost
                     priority = float(manhattan_distance(nxt, target))
                     heapq.heappush(pq, (priority, next(counter), nxt))
 
-    # 5. A*: Optimal f(n) = g(n) + h(n) dengan batas kedalaman
-    elif algo in ["A_STAR", "A*"]:
+    # 5. A* (Dengan History Penalty) & A* (Tanpa History Penalty):
+    #    Optimal f(n) = g(n) + h(n) dengan batas kedalaman
+    elif algo in ["A_STAR", "A*", "A_STAR_NO_HISTORY", "A*_NO_HISTORY"]:
         pq = [(float(manhattan_distance(start, target)), 0.0, next(counter), start)]
-        g_score = {start: 0.0}
         while pq:
             f, curr_g, _, curr = heapq.heappop(pq)
             if curr_g > g_score.get(curr, float("inf")):
@@ -257,7 +291,13 @@ def run_search(
             update_fallback(curr, curr_depth, curr_g, use_cost=True)
             if curr == target:
                 path = reconstruct_path(came_from, start, target)
-                return path, nodes_explored, max_depth, max(0, len(path) - 1)
+                return (
+                    path,
+                    nodes_explored,
+                    max_depth,
+                    max(0, len(path) - 1),
+                    round(curr_g, 2),
+                )
             if max_depth_limit > 0 and curr_depth >= max_depth_limit:
                 continue
             for nxt, cost in get_neighbors(
@@ -273,8 +313,14 @@ def run_search(
 
     if best_fallback is not None:
         path = reconstruct_path(came_from, start, best_fallback)
-        return path, nodes_explored, max_depth, max(0, len(path) - 1)
-    return [], nodes_explored, max_depth, 0
+        return (
+            path,
+            nodes_explored,
+            max_depth,
+            max(0, len(path) - 1),
+            round(g_score.get(best_fallback, 0.0), 2),
+        )
+    return [], nodes_explored, max_depth, 0, 0.0
 
 
 # --------------------------------------------------------------------------
@@ -288,7 +334,7 @@ def find_paths_multi(req: MultiPathRequest):
         target_tuple = (enemy_info.target[0], enemy_info.target[1])
 
         t_start = time.perf_counter()
-        path, nodes, max_depth, solution_depth = run_search(
+        path, nodes, max_depth, solution_depth, total_cost = run_search(
             enemy_info.algorithm,
             req.grid,
             start_tuple,
@@ -313,6 +359,7 @@ def find_paths_multi(req: MultiPathRequest):
                 "nodes_explored": nodes,
                 "max_depth": max_depth,
                 "solution_depth": solution_depth,
+                "total_cost": total_cost,
                 "exec_time_ms": exec_time,
             }
         )
@@ -1649,7 +1696,8 @@ def get_frontend():
                                 <label for="ui-algo-single" class="control-pill-label">Pilih Algoritma Bot</label>
                                 <div class="select-wrap">
                                     <select id="ui-algo-single" class="arcade-select" onchange="syncSetupState()">
-                                        <option value="A_STAR" selected>A* Search Algorithm</option>
+                                        <option value="A_STAR" selected>A* (Dengan History Penalty)</option>
+                                        <option value="A_STAR_NO_HISTORY">A* (Tanpa History Penalty)</option>
                                         <option value="DIJKSTRA">Dijkstra Algorithm</option>
                                         <option value="UCS">Uniform Cost (UCS)</option>
                                         <option value="GBFS">Greedy Best-First (GBFS)</option>
@@ -1664,7 +1712,8 @@ def get_frontend():
                                         <label for="ui-algo-bot1" class="control-pill-label">Algoritma Bot 1</label>
                                         <div class="select-wrap">
                                             <select id="ui-algo-bot1" class="arcade-select" onchange="syncSetupState()">
-                                                <option value="A_STAR" selected>A* Search Algorithm</option>
+                                                <option value="A_STAR" selected>A* (Dengan History Penalty)</option>
+                                                <option value="A_STAR_NO_HISTORY">A* (Tanpa History Penalty)</option>
                                                 <option value="DIJKSTRA">Dijkstra Algorithm</option>
                                                 <option value="UCS">Uniform Cost (UCS)</option>
                                                 <option value="GBFS">Greedy Best-First (GBFS)</option>
@@ -1676,8 +1725,9 @@ def get_frontend():
                                         <label for="ui-algo-bot2" class="control-pill-label">Algoritma Bot 2</label>
                                         <div class="select-wrap">
                                             <select id="ui-algo-bot2" class="arcade-select" onchange="syncSetupState()">
-                                                <option value="A_STAR">A* Search Algorithm</option>
-                                                <option value="DIJKSTRA" selected>Dijkstra Algorithm</option>
+                                                <option value="A_STAR">A* (Dengan History Penalty)</option>
+                                                <option value="A_STAR_NO_HISTORY" selected>A* (Tanpa History Penalty)</option>
+                                                <option value="DIJKSTRA">Dijkstra Algorithm</option>
                                                 <option value="UCS">Uniform Cost (UCS)</option>
                                                 <option value="GBFS">Greedy Best-First (GBFS)</option>
                                                 <option value="BFS">Breadth-First (BFS)</option>
@@ -1800,7 +1850,7 @@ def get_frontend():
                                 <small id="summaryEntity2Role">Bot · VECTRA</small>
                                 <div class="mini-char-row">
                                     <span class="mini-char-icon" id="summaryEntity2Icon"></span>
-                                    <b id="summaryEntity2Sub">A* Search Algorithm</b>
+                                    <b id="summaryEntity2Sub">A* (Dengan History Penalty)</b>
                                 </div>
                             </div>
                         </div>
@@ -1840,7 +1890,7 @@ def get_frontend():
                             <span>Peta: <b id="mapNameAnalysis">Klasik</b></span>
                             <span id="winSummary" class="metric-value">B1: 0 | B2: 0 | Seri: 0</span>
                         </div>
-                        <p class="rules-note">Jangkauan ledakan tetap kotak 3x3 (9 ubin). Max depth: ekspansi terdalam; solution depth: panjang langkah solusi.</p>
+                        <p class="rules-note">Jangkauan ledakan tetap kotak 3x3 (9 ubin). Max depth: ekspansi terdalam; solution depth: panjang langkah solusi; cost jalur: total bobot biaya g(n).</p>
                         <table class="stats-table">
                             <thead>
                                 <tr>
@@ -1850,12 +1900,13 @@ def get_frontend():
                                 </tr>
                             </thead>
                             <tbody>
-                                <tr><td>Algoritma</td><td id="algoNameA">A*</td><td class="bot-b-column" id="algoNameB">Dijkstra</td></tr>
+                                <tr><td>Algoritma</td><td id="algoNameA">A* (History)</td><td class="bot-b-column" id="algoNameB">A* (No History)</td></tr>
                                 <tr><td>Batas Depth</td><td id="limitDepthA">12</td><td class="bot-b-column" id="limitDepthB">12</td></tr>
                                 <tr><td>Wins</td><td id="winsA">0</td><td class="bot-b-column" id="winsB">0</td></tr>
                                 <tr><td>Dikunjungi (rata-rata)</td><td><span id="nodesA">0</span> (<span id="avgNodesA">0</span>)</td><td class="bot-b-column"><span id="nodesB">0</span> (<span id="avgNodesB">0</span>)</td></tr>
                                 <tr><td>Depth maks. (rata-rata)</td><td><span id="depthA">0</span> (<span id="avgDepthA">0</span>)</td><td class="bot-b-column"><span id="depthB">0</span> (<span id="avgDepthB">0</span>)</td></tr>
                                 <tr><td>Depth solusi (rata-rata)</td><td><span id="solutionA">0</span> (<span id="avgSolutionA">0</span>)</td><td class="bot-b-column"><span id="solutionB">0</span> (<span id="avgSolutionB">0</span>)</td></tr>
+                                <tr><td>Cost jalur (rata-rata)</td><td><span id="costA">0</span> (<span id="avgCostA">0</span>)</td><td class="bot-b-column"><span id="costB">0</span> (<span id="avgCostB">0</span>)</td></tr>
                                 <tr><td>Waktu (rata-rata)</td><td><span id="timeA">0 ms</span> (<span id="avgTimeA">0 ms</span>)</td><td class="bot-b-column"><span id="timeB">0 ms</span> (<span id="avgTimeB">0 ms</span>)</td></tr>
                                 <tr><td>Status</td><td id="stateA">HUNT</td><td class="bot-b-column" id="stateB">HUNT</td></tr>
                             </tbody>
@@ -1932,11 +1983,21 @@ def get_frontend():
             });
 
             const ALGO_LABELS = {
-                "A_STAR": "A* Search Algorithm",
+                "A_STAR": "A* (Dengan History Penalty)",
+                "A_STAR_NO_HISTORY": "A* (Tanpa History Penalty)",
                 "DIJKSTRA": "Dijkstra Algorithm",
                 "UCS": "Uniform Cost (UCS)",
                 "GBFS": "Greedy Best-First (GBFS)",
                 "BFS": "Breadth-First (BFS)"
+            };
+
+            const ALGO_SHORT_LABELS = {
+                "A_STAR": "A* (History)",
+                "A_STAR_NO_HISTORY": "A* (No History)",
+                "DIJKSTRA": "Dijkstra",
+                "UCS": "UCS",
+                "GBFS": "GBFS",
+                "BFS": "BFS"
             };
 
             const DEPTH_LABELS = {
@@ -1957,7 +2018,7 @@ def get_frontend():
                 selectedChars: [0, 1],
                 algoSingle: "A_STAR",
                 algoBot1: "A_STAR",
-                algoBot2: "DIJKSTRA",
+                algoBot2: "A_STAR_NO_HISTORY",
                 maxDepth: 12
             };
 
@@ -2218,7 +2279,8 @@ def get_frontend():
                 wins1: 0, wins2: 0, draws: 0,
                 nodesSum1: 0, timeSum1: 0, calls1: 0,
                 nodesSum2: 0, timeSum2: 0, calls2: 0,
-                depthSum1:0, solutionSum1:0, depthSum2:0, solutionSum2:0
+                depthSum1: 0, solutionSum1: 0, costSum1: 0,
+                depthSum2: 0, solutionSum2: 0, costSum2: 0
             };
 
             function getActiveAlgoA() {
@@ -2229,13 +2291,20 @@ def get_frontend():
                 return uiState.algoBot2;
             }
 
+            function isHistoryEnabledForAlgo(algo) {
+                return (algo || 'A_STAR').toUpperCase() !== 'A_STAR_NO_HISTORY';
+            }
+
             function resetSeriesStats() {
                 seriesStats = {
                     wins1: 0, wins2: 0, draws: 0,
                     nodesSum1: 0, timeSum1: 0, calls1: 0,
                     nodesSum2: 0, timeSum2: 0, calls2: 0,
-                    depthSum1:0, solutionSum1:0, depthSum2:0, solutionSum2:0
+                    depthSum1: 0, solutionSum1: 0, costSum1: 0,
+                    depthSum2: 0, solutionSum2: 0, costSum2: 0
                 };
+                document.getElementById('costA').innerText = '0';
+                document.getElementById('costB').innerText = '0';
                 updateSeriesHUD();
             }
 
@@ -2249,15 +2318,17 @@ def get_frontend():
                 const avgT1 = seriesStats.calls1 ? (seriesStats.timeSum1 / seriesStats.calls1).toFixed(3) + " ms" : "0 ms";
                 document.getElementById('avgNodesA').innerText = avgN1;
                 document.getElementById('avgTimeA').innerText = avgT1;
-                document.getElementById('avgDepthA').innerText = seriesStats.calls1 ? (seriesStats.depthSum1/seriesStats.calls1).toFixed(1) : '0';
-                document.getElementById('avgSolutionA').innerText = seriesStats.calls1 ? (seriesStats.solutionSum1/seriesStats.calls1).toFixed(1) : '0';
+                document.getElementById('avgDepthA').innerText = seriesStats.calls1 ? (seriesStats.depthSum1 / seriesStats.calls1).toFixed(1) : '0';
+                document.getElementById('avgSolutionA').innerText = seriesStats.calls1 ? (seriesStats.solutionSum1 / seriesStats.calls1).toFixed(1) : '0';
+                document.getElementById('avgCostA').innerText = seriesStats.calls1 ? (seriesStats.costSum1 / seriesStats.calls1).toFixed(2) : '0';
 
                 const avgN2 = seriesStats.calls2 ? (seriesStats.nodesSum2 / seriesStats.calls2).toFixed(1) : "0";
                 const avgT2 = seriesStats.calls2 ? (seriesStats.timeSum2 / seriesStats.calls2).toFixed(3) + " ms" : "0 ms";
                 document.getElementById('avgNodesB').innerText = avgN2;
                 document.getElementById('avgTimeB').innerText = avgT2;
-                document.getElementById('avgDepthB').innerText = seriesStats.calls2 ? (seriesStats.depthSum2/seriesStats.calls2).toFixed(1) : '0';
-                document.getElementById('avgSolutionB').innerText = seriesStats.calls2 ? (seriesStats.solutionSum2/seriesStats.calls2).toFixed(1) : '0';
+                document.getElementById('avgDepthB').innerText = seriesStats.calls2 ? (seriesStats.depthSum2 / seriesStats.calls2).toFixed(1) : '0';
+                document.getElementById('avgSolutionB').innerText = seriesStats.calls2 ? (seriesStats.solutionSum2 / seriesStats.calls2).toFixed(1) : '0';
+                document.getElementById('avgCostB').innerText = seriesStats.calls2 ? (seriesStats.costSum2 / seriesStats.calls2).toFixed(2) : '0';
             }
 
             const OVERDRIVE_TICKS = 1200;    // 20 detik
@@ -2324,8 +2395,8 @@ def get_frontend():
 
                 document.getElementById('summaryMode').innerText = currentGameMode === 'PvB' ? 'Player vs Bot' : 'Bot vs Bot';
                 document.getElementById('summaryDepth').innerText = depthDisplay;
-                document.getElementById('algoNameA').innerText = algoA;
-                document.getElementById('algoNameB').innerText = algoB;
+                document.getElementById('algoNameA').innerText = ALGO_SHORT_LABELS[algoA] || algoA;
+                document.getElementById('algoNameB').innerText = ALGO_SHORT_LABELS[algoB] || algoB;
                 document.getElementById('limitDepthA').innerText = depthShort;
                 document.getElementById('limitDepthB').innerText = depthShort;
 
@@ -2621,7 +2692,7 @@ def get_frontend():
                 return oppPos;
             }
 
-            function pickTarget(e, aliveEnemies) {
+            function pickTarget(e, aliveEnemies, useHistory) {
                 let opponent = player;
                 if (currentGameMode === "BvB") {
                     const other = aliveEnemies.find(o => o.id !== e.id);
@@ -2641,7 +2712,8 @@ def get_frontend():
                     e.stateTimer = 0;
                 }
 
-                if (isLooping(e.history) || e.idle >= 8) {
+                const loopTriggered = useHistory ? (isLooping(e.history) || e.idle >= 8) : (e.idle >= 8);
+                if (loopTriggered) {
                     e.state = 'BREAK_LOOP';
                     e.stateTimer = 18;
                     e.altTarget = getBreakLoopTarget(e.r, e.c, hunt);
@@ -2753,8 +2825,8 @@ def get_frontend():
                 isFetching = true;
                 const algoA = getActiveAlgoA();
                 const algoB = getActiveAlgoB();
-                document.getElementById('algoNameA').innerText = algoA;
-                document.getElementById('algoNameB').innerText = algoB;
+                document.getElementById('algoNameA').innerText = ALGO_SHORT_LABELS[algoA] || algoA;
+                document.getElementById('algoNameB').innerText = ALGO_SHORT_LABELS[algoB] || algoB;
 
                 const dangerBefore = [...getDangerTimes().keys()].map(s => s.split(',').map(Number));
                 const huntTargets = {};
@@ -2765,16 +2837,18 @@ def get_frontend():
                         .map(s => ({ ...s, ttl: s.ttl - 1 }))
                         .filter(s => s.ttl > 0);
 
-                    const { target, hunt } = pickTarget(e, aliveEnemies);
+                    const botAlgo = e.id === 1 ? algoA : algoB;
+                    const useHistory = isHistoryEnabledForAlgo(botAlgo);
+                    const { target, hunt } = pickTarget(e, aliveEnemies, useHistory);
                     huntTargets[e.id] = hunt;
                     document.getElementById(e.id === 1 ? 'stateA' : 'stateB').innerText = e.state;
                     return {
                         id: e.id,
                         pos: [e.r, e.c],
                         target: target,
-                        algorithm: e.id === 1 ? algoA : algoB,
+                        algorithm: botAlgo,
                         max_depth: uiState.maxDepth,
-                        history: e.history || [],
+                        history: useHistory ? (e.history || []) : [],
                         danger: dangerBefore
                     };
                 });
@@ -2800,6 +2874,8 @@ def get_frontend():
                             const enemyObj = enemies.find(e => e.id === resItem.id);
                             if (!enemyObj || !enemyObj.alive) return;
 
+                            const costVal = Number(resItem.total_cost ?? 0);
+
                             if (enemyObj.id === 1) {
                                 document.getElementById('nodesA').innerText = resItem.nodes_explored;
                                 document.getElementById('timeA').innerText = resItem.exec_time_ms + ' ms';
@@ -2808,7 +2884,10 @@ def get_frontend():
                                 seriesStats.calls1++;
                                 document.getElementById('depthA').innerText = resItem.max_depth;
                                 document.getElementById('solutionA').innerText = resItem.solution_depth;
-                                seriesStats.depthSum1 += resItem.max_depth; seriesStats.solutionSum1 += resItem.solution_depth;
+                                document.getElementById('costA').innerText = costVal.toFixed(2);
+                                seriesStats.depthSum1 += resItem.max_depth;
+                                seriesStats.solutionSum1 += resItem.solution_depth;
+                                seriesStats.costSum1 += costVal;
                             } else {
                                 document.getElementById('nodesB').innerText = resItem.nodes_explored;
                                 document.getElementById('timeB').innerText = resItem.exec_time_ms + ' ms';
@@ -2817,7 +2896,10 @@ def get_frontend():
                                 seriesStats.calls2++;
                                 document.getElementById('depthB').innerText = resItem.max_depth;
                                 document.getElementById('solutionB').innerText = resItem.solution_depth;
-                                seriesStats.depthSum2 += resItem.max_depth; seriesStats.solutionSum2 += resItem.solution_depth;
+                                document.getElementById('costB').innerText = costVal.toFixed(2);
+                                seriesStats.depthSum2 += resItem.max_depth;
+                                seriesStats.solutionSum2 += resItem.solution_depth;
+                                seriesStats.costSum2 += costVal;
                             }
                             updateSeriesHUD();
 
