@@ -19,9 +19,10 @@ DIRS4: List[Tuple[int, int]] = [(-1, 0), (1, 0), (0, -1), (0, 1)]
 
 STEP_FRAMES = 12
 SAFETY_MARGIN = 3
-OVERDRIVE_TICKS = 1200     # 20 detik
-SUDDEN_DEATH_TICKS = 2100  # 35 detik
-MAX_AUTORUN_TICKS = 2800   # Batas maksimum tick per ronde pada Auto Run
+OVERDRIVE_TICKS = 1200            # 20 detik
+SUDDEN_DEATH_TICKS = 2100         # 35 detik
+SUDDEN_DEATH_DROP_INTERVAL = 35   # Runtuh 1 pasangan simetris setiap 35 tick (~0.58 detik)
+MAX_AUTORUN_TICKS = 4800          # 80 detik (Sudden Death penuh 45 detik hingga titik pusat)
 
 ALL_ALGORITHMS: List[str] = [
     "A_STAR",
@@ -122,21 +123,23 @@ MAPS: Dict[str, Dict[str, Any]] = {
 
 
 def build_symmetric_spiral_pairs() -> List[Tuple[Tuple[int, int], Tuple[int, int]]]:
+    """Menghasilkan 71 pasangan ubin simetris dari pinggir hingga menyisakan 1 petak pusat (6, 7)."""
     pairs: List[Tuple[Tuple[int, int], Tuple[int, int]]] = []
     seen: Set[str] = set()
+    center = (ROWS // 2, COLS // 2)
 
     def add_pair(r: int, c: int) -> None:
+        if (r, c) == center:
+            return
         mr, mc = ROWS - 1 - r, COLS - 1 - c
         k1, k2 = f"{r},{c}", f"{mr},{mc}"
         if k1 in seen or k2 in seen:
-            return
-        if 5 <= r <= 7 and 5 <= c <= 9:
             return
         seen.add(k1)
         seen.add(k2)
         pairs.append(((r, c), (mr, mc)))
 
-    for layer in range(1, 5):
+    for layer in range(1, 7):
         top, bottom = layer, ROWS - 1 - layer
         left, right = layer, COLS - 1 - layer
         for c in range(left, right + 1):
@@ -496,8 +499,28 @@ def compute_blast_tiles(grid: List[List[int]], r: int, c: int) -> List[Tuple[int
     return tiles
 
 
+def get_upcoming_sd_danger(
+    sim_ticks: int, spiral_idx: int, sd_timer: int
+) -> List[Tuple[Tuple[int, int], int]]:
+    """Menghitung estimasi waktu runtuh (tick) untuk 3 pasangan ubin Sudden Death berikutnya."""
+    if sim_ticks < SUDDEN_DEATH_TICKS or spiral_idx >= len(SYMMETRIC_SPIRAL_PAIRS):
+        return []
+    upcoming: List[Tuple[Tuple[int, int], int]] = []
+    first_eta = max(1, SUDDEN_DEATH_DROP_INTERVAL - sd_timer)
+    for offset in range(3):
+        idx = spiral_idx + offset
+        if idx >= len(SYMMETRIC_SPIRAL_PAIRS):
+            break
+        eta = first_eta + offset * SUDDEN_DEATH_DROP_INTERVAL
+        for pos in SYMMETRIC_SPIRAL_PAIRS[idx]:
+            upcoming.append((pos, eta))
+    return upcoming
+
+
 def compute_danger_times(
-    grid: List[List[int]], bombs: List[Dict[str, Any]]
+    grid: List[List[int]],
+    bombs: List[Dict[str, Any]],
+    upcoming_sd: List[Tuple[Tuple[int, int], int]] | None = None,
 ) -> Dict[Tuple[int, int], int]:
     sets = [compute_blast_tiles(grid, b["r"], b["c"]) for b in bombs]
     eff = [b["timer"] for b in bombs]
@@ -523,6 +546,14 @@ def compute_danger_times(
             key = (nr, nc)
             if key not in times or times[key] > eff[i]:
                 times[key] = eff[i]
+
+    if upcoming_sd:
+        for (sr, sc), eta in upcoming_sd:
+            if 0 <= sr < ROWS and 0 <= sc < COLS and grid[sr][sc] not in (1, 4):
+                key = (sr, sc)
+                if key not in times or times[key] > eta:
+                    times[key] = eta
+
     return times
 
 
@@ -577,10 +608,11 @@ def can_escape_after_bomb(
     c: int,
     dirs: List[Tuple[int, int]],
     blocked: Set[Tuple[int, int]],
+    upcoming_sd: List[Tuple[Tuple[int, int], int]] | None = None,
 ) -> Tuple[Tuple[int, int], bool]:
     phase = get_phase_config(sim_ticks)
     bombs.append({"r": r, "c": c, "timer": phase["fuse"], "owner_id": -1})
-    times = compute_danger_times(grid, bombs)
+    times = compute_danger_times(grid, bombs, upcoming_sd)
     bombs.pop()
     return find_escape_move(grid, r, c, times, dirs, blocked)
 
@@ -674,10 +706,17 @@ def select_bot_target(
     enemy: Dict[str, Any],
     alive_enemies: List[Dict[str, Any]],
     use_history: bool,
+    sim_ticks: int,
     rng: random.Random,
 ) -> Tuple[List[int], Tuple[int, int]]:
     other = next((o for o in alive_enemies if o["id"] != enemy["id"]), enemy)
     hunt = (other["r"], other["c"])
+    center = (ROWS // 2, COLS // 2)
+
+    # Saat Sudden Death, jika bot masih berada di luar zona pusat, prioritaskan merebut pusat arena
+    if sim_ticks >= SUDDEN_DEATH_TICKS and grid[center[0]][center[1]] not in (1, 4):
+        if manhattan_distance((enemy["r"], enemy["c"]), center) > 2:
+            return [center[0], center[1]], hunt
 
     if enemy["state"] == "BREAK_LOOP":
         reached = (
@@ -739,6 +778,7 @@ def decide_bot_action(
     hunt: Tuple[int, int],
     times: Dict[Tuple[int, int], int],
     blocked: Set[Tuple[int, int]],
+    upcoming_sd: List[Tuple[Tuple[int, int], int]],
     rng: random.Random,
 ) -> Tuple[int, int, bool, bool]:
     stay = (enemy["r"], enemy["c"], False, False)
@@ -768,7 +808,14 @@ def decide_bot_action(
         if not can_place:
             return None
         esc_step, safe = can_escape_after_bomb(
-            grid, bombs, sim_ticks, enemy["r"], enemy["c"], dirs, blocked
+            grid,
+            bombs,
+            sim_ticks,
+            enemy["r"],
+            enemy["c"],
+            dirs,
+            blocked,
+            upcoming_sd,
         )
         if safe:
             return (esc_step[0], esc_step[1], True, False)
@@ -844,10 +891,11 @@ def decide_bot_action(
 
 
 def simulate_headless_scenario(spec: ScenarioSpec) -> Dict[str, Any]:
-    """Menjalankan satu skenario Bot vs Bot secara deterministik dan mengembalikan metrik lengkap."""
+    """Menjalankan satu skenario Bot vs Bot termasuk Sudden Death penuh hingga diperoleh pemenang."""
     rng = random.Random(spec.seed + spec.scenario_id)
     map_info = MAPS.get(spec.map_key, MAPS["classic"])
     grid = [row[:] for row in map_info["grid"]]
+    center = (ROWS // 2, COLS // 2)
 
     enemies: List[Dict[str, Any]] = [
         {
@@ -921,23 +969,36 @@ def simulate_headless_scenario(spec: ScenarioSpec) -> Dict[str, Any]:
     while sim_ticks < MAX_AUTORUN_TICKS:
         sim_ticks += 1
 
-        # Sudden death collapse
+        # Sudden death collapse penuh dari pinggir menuju pusat arena (6, 7)
         if sim_ticks >= SUDDEN_DEATH_TICKS:
             sd_timer += 1
-            if sd_timer >= 75 and spiral_idx < len(SYMMETRIC_SPIRAL_PAIRS):
+            if sd_timer >= SUDDEN_DEATH_DROP_INTERVAL:
                 sd_timer = 0
-                for sr, sc in SYMMETRIC_SPIRAL_PAIRS[spiral_idx]:
-                    if grid[sr][sc] != 1:
-                        bombs = [
-                            b
-                            for b in bombs
-                            if not (b["r"] == sr and b["c"] == sc)
-                        ]
-                        grid[sr][sc] = 4
+                if spiral_idx < len(SYMMETRIC_SPIRAL_PAIRS):
+                    for sr, sc in SYMMETRIC_SPIRAL_PAIRS[spiral_idx]:
+                        if grid[sr][sc] != 1:
+                            bombs = [
+                                b
+                                for b in bombs
+                                if not (b["r"] == sr and b["c"] == sc)
+                            ]
+                            grid[sr][sc] = 4
+                            for e in enemies:
+                                if e["alive"] and e["r"] == sr and e["c"] == sc:
+                                    e["alive"] = False
+                    spiral_idx += 1
+
+                    # Buka blok kayu di titik pusat (6, 7) saat Sudden Death mencapai zona tengah
+                    if spiral_idx >= 64 and grid[center[0]][center[1]] == 2:
+                        grid[center[0]][center[1]] = 0
+                else:
+                    # Tahap pamungkas: runtuhkan titik pusat jika pertandingan masih berlanjut
+                    cr, cc = center
+                    if grid[cr][cc] != 4:
+                        grid[cr][cc] = 4
                         for e in enemies:
-                            if e["alive"] and e["r"] == sr and e["c"] == sc:
+                            if e["alive"] and e["r"] == cr and e["c"] == cc:
                                 e["alive"] = False
-                spiral_idx += 1
 
         # Update bom dan ledakan 3x3
         for i in range(len(bombs) - 1, -1, -1):
@@ -964,8 +1025,10 @@ def simulate_headless_scenario(spec: ScenarioSpec) -> Dict[str, Any]:
             break
 
         if sim_ticks % STEP_FRAMES == 0:
+            upcoming_sd = get_upcoming_sd_danger(sim_ticks, spiral_idx, sd_timer)
             danger_before = [
-                [r, c] for (r, c) in compute_danger_times(grid, bombs).keys()
+                [r, c]
+                for (r, c) in compute_danger_times(grid, bombs, upcoming_sd).keys()
             ]
             hunts: Dict[int, Tuple[int, int]] = {}
             reqs: List[Tuple[Dict[str, Any], List[int], bool]] = []
@@ -980,7 +1043,7 @@ def simulate_headless_scenario(spec: ScenarioSpec) -> Dict[str, Any]:
                 ]
                 use_hist = e["algo"] != "A_STAR_NO_HISTORY"
                 target, hunt = select_bot_target(
-                    grid, e, alive, use_hist, rng
+                    grid, e, alive, use_hist, sim_ticks, rng
                 )
                 hunts[e["id"]] = hunt
                 reqs.append((e, target, use_hist))
@@ -1019,7 +1082,7 @@ def simulate_headless_scenario(spec: ScenarioSpec) -> Dict[str, Any]:
                 st["time_last"] = dt_ms
 
                 claimed.discard((e["r"], e["c"]))
-                times = compute_danger_times(grid, bombs)
+                times = compute_danger_times(grid, bombs, upcoming_sd)
                 nr, nc, place_b, wait_b = decide_bot_action(
                     grid,
                     bombs,
@@ -1029,6 +1092,7 @@ def simulate_headless_scenario(spec: ScenarioSpec) -> Dict[str, Any]:
                     hunts[e["id"]],
                     times,
                     claimed,
+                    upcoming_sd,
                     rng,
                 )
 
@@ -1070,19 +1134,38 @@ def simulate_headless_scenario(spec: ScenarioSpec) -> Dict[str, Any]:
                 elif not wait_b:
                     e["idle"] += 1
 
+    m1, m2 = metrics[1], metrics[2]
+    c1 = max(1, m1["calls"])
+    c2 = max(1, m2["calls"])
+    avg_cost1 = round(m1["cost_sum"] / c1, 2)
+    avg_cost2 = round(m2["cost_sum"] / c2, 2)
+
     alive = [e for e in enemies if e["alive"]]
     if len(alive) == 1:
         winner = "Bot 1" if alive[0]["id"] == 1 else "Bot 2"
         winner_algo = alive[0]["algo"]
         winner_algo_label = ALGO_LABELS.get(winner_algo, winner_algo)
     else:
-        winner = "Seri"
-        winner_algo = "SERI"
-        winner_algo_label = "Seri"
+        # Tie-breaker Sudden Death:
+        # 1. Penguasaan wilayah pusat arena (jarak Manhattan terdekat ke (6, 7))
+        # 2. Efisiensi biaya jalur rata-rata g(n) lebih rendah
+        dist1 = manhattan_distance((enemies[0]["r"], enemies[0]["c"]), center)
+        dist2 = manhattan_distance((enemies[1]["r"], enemies[1]["c"]), center)
+        if dist1 != dist2:
+            win_bot = enemies[0] if dist1 < dist2 else enemies[1]
+            winner = "Bot 1" if win_bot["id"] == 1 else "Bot 2"
+            winner_algo = win_bot["algo"]
+            winner_algo_label = ALGO_LABELS.get(winner_algo, winner_algo)
+        elif avg_cost1 != avg_cost2:
+            win_bot = enemies[0] if avg_cost1 < avg_cost2 else enemies[1]
+            winner = "Bot 1" if win_bot["id"] == 1 else "Bot 2"
+            winner_algo = win_bot["algo"]
+            winner_algo_label = ALGO_LABELS.get(winner_algo, winner_algo)
+        else:
+            winner = "Seri"
+            winner_algo = "SERI"
+            winner_algo_label = "Seri"
 
-    m1, m2 = metrics[1], metrics[2]
-    c1 = max(1, m1["calls"])
-    c2 = max(1, m2["calls"])
     depth_label = (
         f"Depth {spec.max_depth}" if spec.max_depth > 0 else "Tak Terbatas (0)"
     )
@@ -1113,7 +1196,7 @@ def simulate_headless_scenario(spec: ScenarioSpec) -> Dict[str, Any]:
         "bot1_solution_depth_last": m1["sol_last"],
         "bot1_solution_depth_avg": round(m1["sol_sum"] / c1, 1),
         "bot1_total_cost_last": m1["cost_last"],
-        "bot1_total_cost_avg": round(m1["cost_sum"] / c1, 2),
+        "bot1_total_cost_avg": avg_cost1,
         "bot1_exec_time_ms_last": m1["time_last"],
         "bot1_exec_time_ms_avg": round(m1["time_sum"] / c1, 3),
         "bot1_end_status": enemies[0]["state"],
@@ -1124,7 +1207,7 @@ def simulate_headless_scenario(spec: ScenarioSpec) -> Dict[str, Any]:
         "bot2_solution_depth_last": m2["sol_last"],
         "bot2_solution_depth_avg": round(m2["sol_sum"] / c2, 1),
         "bot2_total_cost_last": m2["cost_last"],
-        "bot2_total_cost_avg": round(m2["cost_sum"] / c2, 2),
+        "bot2_total_cost_avg": avg_cost2,
         "bot2_exec_time_ms_last": m2["time_last"],
         "bot2_exec_time_ms_avg": round(m2["time_sum"] / c2, 3),
         "bot2_end_status": enemies[1]["state"],
@@ -2984,7 +3067,7 @@ def get_frontend():
                     <div class="autorun-topbar">
                         <div class="autorun-title-group">
                             <h2>AUTO RUN — EVALUASI SEMUA SKENARIO</h2>
-                            <p>Simulasi otomatis seluruh kombinasi Peta, Pasangan Algoritma AI, dan Tingkat Depth</p>
+                            <p>Simulasi otomatis seluruh kombinasi Peta, Pasangan Algoritma AI, Tingkat Depth, &amp; Sudden Death Penuh</p>
                         </div>
 
                         <div class="autorun-controls">
@@ -3658,7 +3741,7 @@ def get_frontend():
                 resultsSec.style.display = 'none';
                 progressFill.style.width = '0%';
                 counterLabel.innerText = `0 / ${total} Skenario (0%)`;
-                statusLabel.innerText = 'Menjalankan simulasi semua skenario...';
+                statusLabel.innerText = 'Menjalankan simulasi semua skenario (termasuk Sudden Death penuh)...';
 
                 const tBatchStart = performance.now();
 
@@ -3868,23 +3951,25 @@ def get_frontend():
                 }
             }
 
-            // Pasangan koordinat simetris putar 180 derajat agar kedua bot terhimpit secara adil
+            // Pasangan koordinat simetris putar 180 derajat penuh sampai pusat arena (6, 7)
             function buildSymmetricSpiralPairs() {
                 const pairs = [];
                 const seen = new Set();
+                const centerR = Math.floor(ROWS / 2);
+                const centerC = Math.floor(COLS / 2);
                 const addPair = (r, c) => {
+                    if (r === centerR && c === centerC) return;
                     const mr = ROWS - 1 - r;
                     const mc = COLS - 1 - c;
                     const k1 = `${r},${c}`;
                     const k2 = `${mr},${mc}`;
                     if (seen.has(k1) || seen.has(k2)) return;
-                    if (r >= 5 && r <= 7 && c >= 5 && c <= 9) return;
                     seen.add(k1);
                     seen.add(k2);
                     pairs.push([[r, c], [mr, mc]]);
                 };
 
-                for (let layer = 1; layer <= 4; layer++) {
+                for (let layer = 1; layer <= 6; layer++) {
                     const top = layer, bottom = ROWS - 1 - layer;
                     const left = layer, right = COLS - 1 - layer;
                     for (let c = left; c <= right; c++) addPair(top, c);
@@ -3960,8 +4045,9 @@ def get_frontend():
                 document.getElementById('avgCostB').innerText = seriesStats.calls2 ? (seriesStats.costSum2 / seriesStats.calls2).toFixed(2) : '0';
             }
 
-            const OVERDRIVE_TICKS = 1200;    // 20 detik
-            const SUDDEN_DEATH_TICKS = 2100; // 35 detik
+            const OVERDRIVE_TICKS = 1200;          // 20 detik
+            const SUDDEN_DEATH_TICKS = 2100;       // 35 detik
+            const SUDDEN_DEATH_DROP_INTERVAL = 35; // Runtuh 1 pasangan simetris setiap 35 tick
 
             function getCurrentPhase() {
                 if (simTicks >= SUDDEN_DEATH_TICKS) {
@@ -4191,6 +4277,21 @@ def get_frontend():
                         if (!times.has(key) || times.get(key) > eff[i]) times.set(key, eff[i]);
                     });
                 });
+
+                if (simTicks >= SUDDEN_DEATH_TICKS && spiralPairIndex < SYMMETRIC_SPIRAL_PAIRS.length) {
+                    const firstEta = Math.max(1, SUDDEN_DEATH_DROP_INTERVAL - suddenDeathDropTimer);
+                    for (let offset = 0; offset < 3; offset++) {
+                        const idx = spiralPairIndex + offset;
+                        if (idx >= SYMMETRIC_SPIRAL_PAIRS.length) break;
+                        const eta = firstEta + offset * SUDDEN_DEATH_DROP_INTERVAL;
+                        for (const [sr, sc] of SYMMETRIC_SPIRAL_PAIRS[idx]) {
+                            if (grid[sr][sc] !== 1 && grid[sr][sc] !== 4) {
+                                const key = `${sr},${sc}`;
+                                if (!times.has(key) || times.get(key) > eta) times.set(key, eta);
+                            }
+                        }
+                    }
+                }
                 return times;
             }
 
@@ -4328,6 +4429,13 @@ def get_frontend():
                     if (other) opponent = other;
                 }
                 const hunt = [opponent.r, opponent.c];
+                const center = [Math.floor(ROWS / 2), Math.floor(COLS / 2)];
+
+                if (simTicks >= SUDDEN_DEATH_TICKS && grid[center[0]][center[1]] !== 1 && grid[center[0]][center[1]] !== 4) {
+                    if (manhattan([e.r, e.c], center) > 2) {
+                        return { target: center, hunt };
+                    }
+                }
 
                 if (e.state === 'BREAK_LOOP') {
                     const reached = e.altTarget && e.r === e.altTarget[0] && e.c === e.altTarget[1];
@@ -4609,23 +4717,40 @@ def get_frontend():
             function updateSuddenDeathCollapse() {
                 if (simTicks < SUDDEN_DEATH_TICKS) return;
                 suddenDeathDropTimer++;
-                if (suddenDeathDropTimer >= 75 && spiralPairIndex < SYMMETRIC_SPIRAL_PAIRS.length) {
+                if (suddenDeathDropTimer >= SUDDEN_DEATH_DROP_INTERVAL) {
                     suddenDeathDropTimer = 0;
-                    const pair = SYMMETRIC_SPIRAL_PAIRS[spiralPairIndex++];
-                    for (const [sr, sc] of pair) {
-                        if (grid[sr][sc] !== 1) {
-                            for (let i = bombs.length - 1; i >= 0; i--) {
-                                if (bombs[i].r === sr && bombs[i].c === sc) bombs.splice(i, 1);
+                    const centerR = Math.floor(ROWS / 2);
+                    const centerC = Math.floor(COLS / 2);
+
+                    if (spiralPairIndex < SYMMETRIC_SPIRAL_PAIRS.length) {
+                        const pair = SYMMETRIC_SPIRAL_PAIRS[spiralPairIndex++];
+                        for (const [sr, sc] of pair) {
+                            if (grid[sr][sc] !== 1) {
+                                for (let i = bombs.length - 1; i >= 0; i--) {
+                                    if (bombs[i].r === sr && bombs[i].c === sc) bombs.splice(i, 1);
+                                }
+                                grid[sr][sc] = 4;
+                                if (player.alive && player.r === sr && player.c === sc) {
+                                    player.alive = false;
+                                }
+                                enemies.forEach(e => {
+                                    if (e.alive && e.r === sr && e.c === sc) e.alive = false;
+                                });
                             }
-                            grid[sr][sc] = 4;
-                            if (player.alive && player.r === sr && player.c === sc) {
-                                player.alive = false;
-                            }
-                            enemies.forEach(e => {
-                                if (e.alive && e.r === sr && e.c === sc) e.alive = false;
-                            });
                         }
+                        if (spiralPairIndex >= 64 && grid[centerR][centerC] === 2) {
+                            grid[centerR][centerC] = 0;
+                        }
+                    } else if (grid[centerR][centerC] !== 4) {
+                        grid[centerR][centerC] = 4;
+                        if (player.alive && player.r === centerR && player.c === centerC) {
+                            player.alive = false;
+                        }
+                        enemies.forEach(e => {
+                            if (e.alive && e.r === centerR && e.c === centerC) e.alive = false;
+                        });
                     }
+
                     if (currentGameMode === "PvB" && !player.alive) {
                         const botName = enemies[0] ? enemies[0].name : 'Bot 1';
                         seriesStats.wins1++;
