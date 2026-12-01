@@ -1,22 +1,156 @@
+import csv
 import heapq
+import io
 import itertools
 import random
 import time
 from collections import deque
-from typing import Dict, List, Set, Tuple
+from typing import Any, Dict, List, Set, Tuple
 
 import uvicorn
 from fastapi import FastAPI
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, Response
 from pydantic import BaseModel
 
 app = FastAPI(title="BOMBERMAN Pathfinding")
 
+ROWS, COLS = 13, 15
 DIRS4: List[Tuple[int, int]] = [(-1, 0), (1, 0), (0, -1), (0, 1)]
+
+STEP_FRAMES = 12
+SAFETY_MARGIN = 3
+OVERDRIVE_TICKS = 1200     # 20 detik
+SUDDEN_DEATH_TICKS = 2100  # 35 detik
+MAX_AUTORUN_TICKS = 2800   # Batas maksimum tick per ronde pada Auto Run
+
+ALL_ALGORITHMS: List[str] = [
+    "A_STAR",
+    "A_STAR_NO_HISTORY",
+    "DIJKSTRA",
+    "UCS",
+    "GBFS",
+    "BFS",
+]
+
+ALGO_LABELS: Dict[str, str] = {
+    "A_STAR": "A* (Dengan History Penalty)",
+    "A_STAR_NO_HISTORY": "A* (Tanpa History Penalty)",
+    "DIJKSTRA": "Dijkstra Algorithm",
+    "UCS": "Uniform Cost (UCS)",
+    "GBFS": "Greedy Best-First (GBFS)",
+    "BFS": "Breadth-First (BFS)",
+}
+
+ALL_DEPTHS: List[int] = [2, 4, 6, 8, 12, 16, 20, 0]
 
 
 # --------------------------------------------------------------------------
-# 1. DATA MODELS
+# 1. MAP GENERATORS & VALIDATION
+# --------------------------------------------------------------------------
+MAP_TEMPLATE: List[List[int]] = [
+    [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+    [1, 0, 0, 0, 2, 2, 2, 2, 2, 2, 2, 2, 0, 0, 1],
+    [1, 0, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 0, 1],
+    [1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1],
+    [1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1],
+    [1, 2, 2, 2, 2, 0, 2, 2, 2, 2, 2, 2, 2, 2, 1],
+    [1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1],
+    [1, 2, 2, 2, 2, 2, 2, 2, 2, 0, 2, 2, 2, 2, 1],
+    [1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1],
+    [1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1],
+    [1, 0, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 0, 1],
+    [1, 0, 0, 2, 2, 2, 2, 2, 2, 2, 2, 0, 0, 0, 1],
+    [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+]
+
+
+def make_variant_map(kind: str) -> List[List[int]]:
+    grid = [
+        [
+            1 if (r == 0 or c == 0 or r == ROWS - 1 or c == COLS - 1) else 2
+            for c in range(COLS)
+        ]
+        for r in range(ROWS)
+    ]
+    for r in range(1, ROWS - 1):
+        for c in range(1, COLS - 1):
+            mr, mc = ROWS - 1 - r, COLS - 1 - c
+            if r > mr or (r == mr and c > mc):
+                continue
+            if kind == "corridor":
+                permanent = ((c in (3, 7, 11)) and (r % 4 != 1)) or (
+                    (r in (4, 8)) and (c % 4 == 1)
+                )
+            else:
+                permanent = (r in (3, 9)) and (c in (4, 10))
+            safe = (
+                (r <= 2 and c <= 2)
+                or (mr <= 2 and mc <= 2)
+                or (r >= ROWS - 3 and c >= COLS - 3)
+                or (mr >= ROWS - 3 and mc >= COLS - 3)
+            )
+            center = (5 <= r <= 7) and (5 <= c <= 9)
+            if safe or center:
+                permanent = False
+            tile_val = (
+                1
+                if permanent
+                else (0 if (kind == "open" and ((r * 7 + c * 3) % 5 != 0)) else 2)
+            )
+            grid[r][c] = tile_val
+            grid[mr][mc] = tile_val
+
+    for r, c in [
+        (1, 1),
+        (1, 2),
+        (1, 3),
+        (2, 1),
+        (11, 13),
+        (11, 12),
+        (11, 11),
+        (10, 13),
+    ]:
+        grid[r][c] = 0
+    return grid
+
+
+MAPS: Dict[str, Dict[str, Any]] = {
+    "classic": {"name": "Klasik", "grid": MAP_TEMPLATE},
+    "corridor": {"name": "Koridor", "grid": make_variant_map("corridor")},
+    "open": {"name": "Terbuka", "grid": make_variant_map("open")},
+}
+
+
+def build_symmetric_spiral_pairs() -> List[Tuple[Tuple[int, int], Tuple[int, int]]]:
+    pairs: List[Tuple[Tuple[int, int], Tuple[int, int]]] = []
+    seen: Set[str] = set()
+
+    def add_pair(r: int, c: int) -> None:
+        mr, mc = ROWS - 1 - r, COLS - 1 - c
+        k1, k2 = f"{r},{c}", f"{mr},{mc}"
+        if k1 in seen or k2 in seen:
+            return
+        if 5 <= r <= 7 and 5 <= c <= 9:
+            return
+        seen.add(k1)
+        seen.add(k2)
+        pairs.append(((r, c), (mr, mc)))
+
+    for layer in range(1, 5):
+        top, bottom = layer, ROWS - 1 - layer
+        left, right = layer, COLS - 1 - layer
+        for c in range(left, right + 1):
+            add_pair(top, c)
+        for r in range(top + 1, bottom):
+            add_pair(r, right)
+    return pairs
+
+
+SYMMETRIC_SPIRAL_PAIRS = build_symmetric_spiral_pairs()
+
+
+# --------------------------------------------------------------------------
+# 2. DATA MODELS
 # --------------------------------------------------------------------------
 class EnemyInfo(BaseModel):
     id: int
@@ -33,8 +167,25 @@ class MultiPathRequest(BaseModel):
     enemies: List[EnemyInfo]
 
 
+class ScenarioSpec(BaseModel):
+    scenario_id: int
+    map_key: str
+    algo_bot1: str
+    algo_bot2: str
+    max_depth: int
+    seed: int = 42
+
+
+class AutoRunBatchRequest(BaseModel):
+    scenarios: List[ScenarioSpec]
+
+
+class AutoRunCsvRequest(BaseModel):
+    results: List[Dict[str, Any]]
+
+
 # --------------------------------------------------------------------------
-# 2. PATHFINDING HELPERS & SEARCH ALGORITHMS
+# 3. PATHFINDING HELPERS & SEARCH ALGORITHMS
 # --------------------------------------------------------------------------
 def manhattan_distance(a: Tuple[int, int], b: Tuple[int, int]) -> int:
     return abs(a[0] - b[0]) + abs(a[1] - b[1])
@@ -98,18 +249,22 @@ def run_search(
     history: List[List[int]],
     danger: List[List[int]],
     max_depth_limit: int = 0,
-) -> Tuple[List[List[int]], int, int, int]:
+    rng: random.Random | None = None,
+) -> Tuple[List[List[int]], int, int, int, float]:
     algo = (algo or "A_STAR").upper()
     counter = itertools.count()
 
     order = list(DIRS4)
-    random.shuffle(order)
+    (rng or random).shuffle(order)
 
+    # Aktifkan history penalty kecuali untuk varian A_STAR_NO_HISTORY
+    use_history_penalty = algo not in {"A_STAR_NO_HISTORY", "A*_NO_HISTORY"}
     history_weights: Dict[Tuple[int, int], float] = {}
-    for idx, pos in enumerate(history):
-        if len(pos) >= 2:
-            key = (pos[0], pos[1])
-            history_weights[key] = history_weights.get(key, 0.0) + 0.65 + (idx * 0.05)
+    if use_history_penalty:
+        for idx, pos in enumerate(history):
+            if len(pos) >= 2:
+                key = (pos[0], pos[1])
+                history_weights[key] = history_weights.get(key, 0.0) + 0.65 + (idx * 0.05)
 
     danger_cells: Set[Tuple[int, int]] = {
         (pos[0], pos[1]) for pos in danger if len(pos) >= 2
@@ -117,6 +272,7 @@ def run_search(
 
     came_from: Dict[Tuple[int, int], Tuple[int, int]] = {}
     depth_from: Dict[Tuple[int, int], int] = {start: 0}
+    g_score: Dict[Tuple[int, int], float] = {start: 0.0}
 
     nodes_explored = 0
     max_depth = 0
@@ -149,22 +305,28 @@ def run_search(
             update_fallback(curr, curr_depth, float(curr_depth), use_cost=False)
             if curr == target:
                 path = reconstruct_path(came_from, start, target)
-                return path, nodes_explored, max_depth, max(0, len(path) - 1)
+                return (
+                    path,
+                    nodes_explored,
+                    max_depth,
+                    max(0, len(path) - 1),
+                    round(g_score.get(target, 0.0), 2),
+                )
             if max_depth_limit > 0 and curr_depth >= max_depth_limit:
                 continue
-            for nxt, _ in get_neighbors(
+            for nxt, cost in get_neighbors(
                 curr, grid, history_weights, danger_cells, order
             ):
                 if nxt not in visited:
                     visited.add(nxt)
                     came_from[nxt] = curr
                     depth_from[nxt] = curr_depth + 1
+                    g_score[nxt] = g_score[curr] + cost
                     queue.append(nxt)
 
     # 2. UCS: Uniform-Cost Search dengan batas kedalaman
     elif algo == "UCS":
         pq = [(0.0, next(counter), start)]
-        g_score = {start: 0.0}
         while pq:
             curr_g, _, curr = heapq.heappop(pq)
             if curr_g > g_score.get(curr, float("inf")):
@@ -175,7 +337,13 @@ def run_search(
             update_fallback(curr, curr_depth, curr_g, use_cost=True)
             if curr == target:
                 path = reconstruct_path(came_from, start, target)
-                return path, nodes_explored, max_depth, max(0, len(path) - 1)
+                return (
+                    path,
+                    nodes_explored,
+                    max_depth,
+                    max(0, len(path) - 1),
+                    round(curr_g, 2),
+                )
             if max_depth_limit > 0 and curr_depth >= max_depth_limit:
                 continue
             for nxt, cost in get_neighbors(
@@ -191,7 +359,6 @@ def run_search(
     # 3. DIJKSTRA: Shortest-path tree terbatas pada kedalaman max_depth_limit
     elif algo == "DIJKSTRA":
         pq = [(0.0, next(counter), start)]
-        g_score = {start: 0.0}
         while pq:
             curr_g, _, curr = heapq.heappop(pq)
             if curr_g > g_score.get(curr, float("inf")):
@@ -202,7 +369,13 @@ def run_search(
             update_fallback(curr, curr_depth, curr_g, use_cost=True)
             if curr == target:
                 path = reconstruct_path(came_from, start, target)
-                return path, nodes_explored, max_depth, max(0, len(path) - 1)
+                return (
+                    path,
+                    nodes_explored,
+                    max_depth,
+                    max(0, len(path) - 1),
+                    round(curr_g, 2),
+                )
             if max_depth_limit > 0 and curr_depth >= max_depth_limit:
                 continue
             for nxt, cost in get_neighbors(
@@ -216,7 +389,13 @@ def run_search(
                     heapq.heappush(pq, (new_g, next(counter), nxt))
         if target in came_from:
             path = reconstruct_path(came_from, start, target)
-            return path, nodes_explored, max_depth, max(0, len(path) - 1)
+            return (
+                path,
+                nodes_explored,
+                max_depth,
+                max(0, len(path) - 1),
+                round(g_score.get(target, 0.0), 2),
+            )
 
     # 4. GBFS: Pure heuristic f(n) = h(n) dengan batas kedalaman
     elif algo == "GBFS":
@@ -230,23 +409,30 @@ def run_search(
             update_fallback(curr, curr_depth, 0.0, use_cost=False)
             if curr == target:
                 path = reconstruct_path(came_from, start, target)
-                return path, nodes_explored, max_depth, max(0, len(path) - 1)
+                return (
+                    path,
+                    nodes_explored,
+                    max_depth,
+                    max(0, len(path) - 1),
+                    round(g_score.get(target, 0.0), 2),
+                )
             if max_depth_limit > 0 and curr_depth >= max_depth_limit:
                 continue
-            for nxt, _ in get_neighbors(
+            for nxt, cost in get_neighbors(
                 curr, grid, history_weights, danger_cells, order
             ):
                 if nxt not in visited:
                     visited.add(nxt)
                     came_from[nxt] = curr
                     depth_from[nxt] = curr_depth + 1
+                    g_score[nxt] = g_score[curr] + cost
                     priority = float(manhattan_distance(nxt, target))
                     heapq.heappush(pq, (priority, next(counter), nxt))
 
-    # 5. A*: Optimal f(n) = g(n) + h(n) dengan batas kedalaman
-    elif algo in ["A_STAR", "A*"]:
+    # 5. A* (Dengan History Penalty) & A* (Tanpa History Penalty):
+    #    Optimal f(n) = g(n) + h(n) dengan batas kedalaman
+    elif algo in ["A_STAR", "A*", "A_STAR_NO_HISTORY", "A*_NO_HISTORY"]:
         pq = [(float(manhattan_distance(start, target)), 0.0, next(counter), start)]
-        g_score = {start: 0.0}
         while pq:
             f, curr_g, _, curr = heapq.heappop(pq)
             if curr_g > g_score.get(curr, float("inf")):
@@ -257,7 +443,13 @@ def run_search(
             update_fallback(curr, curr_depth, curr_g, use_cost=True)
             if curr == target:
                 path = reconstruct_path(came_from, start, target)
-                return path, nodes_explored, max_depth, max(0, len(path) - 1)
+                return (
+                    path,
+                    nodes_explored,
+                    max_depth,
+                    max(0, len(path) - 1),
+                    round(curr_g, 2),
+                )
             if max_depth_limit > 0 and curr_depth >= max_depth_limit:
                 continue
             for nxt, cost in get_neighbors(
@@ -273,12 +465,726 @@ def run_search(
 
     if best_fallback is not None:
         path = reconstruct_path(came_from, start, best_fallback)
-        return path, nodes_explored, max_depth, max(0, len(path) - 1)
-    return [], nodes_explored, max_depth, 0
+        return (
+            path,
+            nodes_explored,
+            max_depth,
+            max(0, len(path) - 1),
+            round(g_score.get(best_fallback, 0.0), 2),
+        )
+    return [], nodes_explored, max_depth, 0, 0.0
 
 
 # --------------------------------------------------------------------------
-# 3. FASTAPI REST ENDPOINT
+# 4. HEADLESS SIMULATION ENGINE FOR AUTO RUN BENCHMARKING
+# --------------------------------------------------------------------------
+def get_phase_config(sim_ticks: int) -> Dict[str, Any]:
+    if sim_ticks >= SUDDEN_DEATH_TICKS:
+        return {"name": "SUDDEN DEATH", "max_bombs": 3, "fuse": 36}
+    if sim_ticks >= OVERDRIVE_TICKS:
+        return {"name": "OVERDRIVE", "max_bombs": 2, "fuse": 48}
+    return {"name": "NORMAL", "max_bombs": 1, "fuse": 60}
+
+
+def compute_blast_tiles(grid: List[List[int]], r: int, c: int) -> List[Tuple[int, int]]:
+    tiles: List[Tuple[int, int]] = []
+    for dr in (-1, 0, 1):
+        for dc in (-1, 0, 1):
+            nr, nc = r + dr, c + dc
+            if 0 <= nr < ROWS and 0 <= nc < COLS and grid[nr][nc] not in (1, 4):
+                tiles.append((nr, nc))
+    return tiles
+
+
+def compute_danger_times(
+    grid: List[List[int]], bombs: List[Dict[str, Any]]
+) -> Dict[Tuple[int, int], int]:
+    sets = [compute_blast_tiles(grid, b["r"], b["c"]) for b in bombs]
+    eff = [b["timer"] for b in bombs]
+    changed, guard = True, 0
+    while changed and guard < 10:
+        guard += 1
+        changed = False
+        for i in range(len(bombs)):
+            for j in range(len(bombs)):
+                if (
+                    i != j
+                    and eff[j] < eff[i]
+                    and any(
+                        t[0] == bombs[i]["r"] and t[1] == bombs[i]["c"]
+                        for t in sets[j]
+                    )
+                ):
+                    eff[i] = eff[j]
+                    changed = True
+    times: Dict[Tuple[int, int], int] = {}
+    for i, tiles in enumerate(sets):
+        for nr, nc in tiles:
+            key = (nr, nc)
+            if key not in times or times[key] > eff[i]:
+                times[key] = eff[i]
+    return times
+
+
+def find_escape_move(
+    grid: List[List[int]],
+    start_r: int,
+    start_c: int,
+    times: Dict[Tuple[int, int], int],
+    dirs: List[Tuple[int, int]],
+    blocked: Set[Tuple[int, int]],
+) -> Tuple[Tuple[int, int], bool]:
+    if (start_r, start_c) not in times:
+        return (start_r, start_c), True
+    max_steps = 8
+    queue: deque[Tuple[int, int, int, Tuple[int, int] | None]] = deque(
+        [(start_r, start_c, 0, None)]
+    )
+    seen = {(start_r, start_c, 0)}
+
+    while queue:
+        r, c, k, first = queue.popleft()
+        if k > 0 and (r, c) not in times:
+            return first or (r, c), True
+        if k >= max_steps:
+            continue
+        for dr, dc in list(dirs) + [(0, 0)]:
+            nr, nc, nk = r + dr, c + dc, k + 1
+            stay_step = dr == 0 and dc == 0
+            if not (0 <= nr < ROWS and 0 <= nc < COLS):
+                continue
+            if not stay_step and grid[nr][nc] != 0:
+                continue
+            key = (nr, nc)
+            if not stay_step and key in blocked:
+                continue
+            t = times.get(key)
+            if t is not None and t <= nk * STEP_FRAMES + SAFETY_MARGIN:
+                continue
+            sk = (nr, nc, nk)
+            if sk in seen:
+                continue
+            seen.add(sk)
+            queue.append((nr, nc, nk, first or (nr, nc)))
+    return (start_r, start_c), False
+
+
+def can_escape_after_bomb(
+    grid: List[List[int]],
+    bombs: List[Dict[str, Any]],
+    sim_ticks: int,
+    r: int,
+    c: int,
+    dirs: List[Tuple[int, int]],
+    blocked: Set[Tuple[int, int]],
+) -> Tuple[Tuple[int, int], bool]:
+    phase = get_phase_config(sim_ticks)
+    bombs.append({"r": r, "c": c, "timer": phase["fuse"], "owner_id": -1})
+    times = compute_danger_times(grid, bombs)
+    bombs.pop()
+    return find_escape_move(grid, r, c, times, dirs, blocked)
+
+
+def has_adjacent_wood_tile(grid: List[List[int]], r: int, c: int) -> bool:
+    for dr in (-1, 0, 1):
+        for dc in (-1, 0, 1):
+            if dr == 0 and dc == 0:
+                continue
+            nr, nc = r + dr, c + dc
+            if 0 <= nr < ROWS and 0 <= nc < COLS and grid[nr][nc] == 2:
+                return True
+    return False
+
+
+def count_walkable_neighbors(grid: List[List[int]], r: int, c: int) -> int:
+    cnt = 0
+    for dr, dc in DIRS4:
+        nr, nc = r + dr, c + dc
+        if 0 <= nr < ROWS and 0 <= nc < COLS and grid[nr][nc] == 0:
+            cnt += 1
+    return cnt
+
+
+def detect_looping_history(history: List[List[int]]) -> bool:
+    if not history or len(history) < 6:
+        return False
+    short_rec = history[-8:]
+    if len(short_rec) >= 8 and len({(p[0], p[1]) for p in short_rec}) <= 3:
+        return True
+    med_rec = history[-18:]
+    if len(med_rec) >= 14:
+        counts: Dict[Tuple[int, int], int] = {}
+        min_r, max_r, min_c, max_c = ROWS, 0, COLS, 0
+        for r, c in med_rec:
+            counts[(r, c)] = counts.get((r, c), 0) + 1
+            min_r, max_r = min(min_r, r), max(max_r, r)
+            min_c, max_c = min(min_c, c), max(max_c, c)
+        if any(v >= 3 for v in counts.values()):
+            return True
+        if (max_r - min_r) + (max_c - min_c) <= 4:
+            return True
+    return False
+
+
+def choose_break_loop_target(
+    grid: List[List[int]],
+    bot_r: int,
+    bot_c: int,
+    hunt: Tuple[int, int],
+    rng: random.Random,
+) -> List[int]:
+    flank: List[List[int]] = []
+    for r in range(1, ROWS - 1):
+        for c in range(1, COLS - 1):
+            if grid[r][c] in (0, 2):
+                if (
+                    manhattan_distance((r, c), (bot_r, bot_c)) >= 4
+                    and manhattan_distance((r, c), hunt) <= 4
+                ):
+                    flank.append([r, c])
+    if flank:
+        return rng.choice(flank)
+    return [ROWS // 2, COLS // 2]
+
+
+def choose_intercept_target(
+    grid: List[List[int]], bot: Dict[str, Any], opponent: Dict[str, Any]
+) -> List[int]:
+    opp_pos = [opponent["r"], opponent["c"]]
+    if manhattan_distance((bot["r"], bot["c"]), (opponent["r"], opponent["c"])) <= 2:
+        return opp_pos
+    dr = opponent["r"] - opponent["prev_r"]
+    dc = opponent["c"] - opponent["prev_c"]
+    if dr == 0 and dc == 0:
+        return opp_pos
+    for step in (2, 1):
+        ir = opponent["r"] + dr * step
+        ic = opponent["c"] + dc * step
+        if (
+            1 <= ir < ROWS - 1
+            and 1 <= ic < COLS - 1
+            and grid[ir][ic] not in (1, 4)
+        ):
+            return [ir, ic]
+    return opp_pos
+
+
+def select_bot_target(
+    grid: List[List[int]],
+    enemy: Dict[str, Any],
+    alive_enemies: List[Dict[str, Any]],
+    use_history: bool,
+    rng: random.Random,
+) -> Tuple[List[int], Tuple[int, int]]:
+    other = next((o for o in alive_enemies if o["id"] != enemy["id"]), enemy)
+    hunt = (other["r"], other["c"])
+
+    if enemy["state"] == "BREAK_LOOP":
+        reached = (
+            enemy["alt_target"] is not None
+            and enemy["r"] == enemy["alt_target"][0]
+            and enemy["c"] == enemy["alt_target"][1]
+        )
+        if (
+            enemy["state_timer"] > 0
+            and enemy["alt_target"] is not None
+            and not reached
+            and grid[enemy["alt_target"][0]][enemy["alt_target"][1]] != 4
+        ):
+            enemy["state_timer"] -= 1
+            return enemy["alt_target"], hunt
+        enemy["state"] = "HUNT"
+        enemy["alt_target"] = None
+        enemy["state_timer"] = 0
+
+    loop_triggered = (
+        (detect_looping_history(enemy["history"]) or enemy["idle"] >= 8)
+        if use_history
+        else (enemy["idle"] >= 8)
+    )
+    if loop_triggered:
+        enemy["state"] = "BREAK_LOOP"
+        enemy["state_timer"] = 18
+        enemy["alt_target"] = choose_break_loop_target(
+            grid, enemy["r"], enemy["c"], hunt, rng
+        )
+        enemy["idle"] = 0
+        enemy["history"] = [[enemy["r"], enemy["c"]]]
+        return enemy["alt_target"], hunt
+
+    return choose_intercept_target(grid, enemy, other), hunt
+
+
+def check_would_hit_enemy(
+    grid: List[List[int]],
+    bombs: List[Dict[str, Any]],
+    sim_ticks: int,
+    r: int,
+    c: int,
+    hunt: Tuple[int, int],
+) -> bool:
+    phase = get_phase_config(sim_ticks)
+    bombs.append({"r": r, "c": c, "timer": phase["fuse"], "owner_id": -1})
+    times = compute_danger_times(grid, bombs)
+    bombs.pop()
+    return hunt in times
+
+
+def decide_bot_action(
+    grid: List[List[int]],
+    bombs: List[Dict[str, Any]],
+    sim_ticks: int,
+    enemy: Dict[str, Any],
+    full_path: List[List[int]],
+    hunt: Tuple[int, int],
+    times: Dict[Tuple[int, int], int],
+    blocked: Set[Tuple[int, int]],
+    rng: random.Random,
+) -> Tuple[int, int, bool, bool]:
+    stay = (enemy["r"], enemy["c"], False, False)
+    dirs = list(DIRS4)
+    rng.shuffle(dirs)
+    phase = get_phase_config(sim_ticks)
+
+    if (enemy["r"], enemy["c"]) in times:
+        esc_step, safe = find_escape_move(
+            grid, enemy["r"], enemy["c"], times, dirs, blocked
+        )
+        if safe:
+            return (esc_step[0], esc_step[1], False, False)
+        return stay
+
+    own_bombs = sum(1 for b in bombs if b["owner_id"] == enemy["id"])
+    can_place = (
+        (own_bombs < phase["max_bombs"])
+        and grid[enemy["r"]][enemy["c"]] == 0
+        and not any(
+            b["r"] == enemy["r"] and b["c"] == enemy["c"] for b in bombs
+        )
+    )
+    nxt = full_path[1] if len(full_path) > 1 else None
+
+    def try_bomb() -> Tuple[int, int, bool, bool] | None:
+        if not can_place:
+            return None
+        esc_step, safe = can_escape_after_bomb(
+            grid, bombs, sim_ticks, enemy["r"], enemy["c"], dirs, blocked
+        )
+        if safe:
+            return (esc_step[0], esc_step[1], True, False)
+        return None
+
+    if nxt and grid[nxt[0]][nxt[1]] == 2:
+        bomb_act = try_bomb()
+        if bomb_act:
+            return bomb_act
+        if own_bombs > 0:
+            return (enemy["r"], enemy["c"], False, True)
+        return stay
+
+    bombed_recently = any(
+        s["r"] == enemy["r"] and s["c"] == enemy["c"]
+        for s in enemy["recent_bomb_spots"]
+    )
+    enemy_cornered = count_walkable_neighbors(grid, hunt[0], hunt[1]) <= 2
+    dist_enemy = manhattan_distance((enemy["r"], enemy["c"]), hunt)
+    direct_hit = (dist_enemy <= 2) and check_would_hit_enemy(
+        grid, bombs, sim_ticks, enemy["r"], enemy["c"], hunt
+    )
+    pinch_trap = (
+        (phase["max_bombs"] >= 2) and (dist_enemy <= 3) and (own_bombs == 1)
+    )
+    can_offensive = (enemy["bomb_cooldown"] <= 0) and (
+        not bombed_recently
+        or has_adjacent_wood_tile(grid, enemy["r"], enemy["c"])
+        or enemy_cornered
+        or pinch_trap
+    )
+
+    if can_place and can_offensive and (direct_hit or pinch_trap):
+        bomb_act = try_bomb()
+        if bomb_act:
+            return bomb_act
+
+    if nxt:
+        nr, nc = nxt[0], nxt[1]
+        key = (nr, nc)
+        if grid[nr][nc] == 0 and key not in times and key not in blocked:
+            return (nr, nc, False, False)
+        if key in times and own_bombs > 0:
+            return (enemy["r"], enemy["c"], False, True)
+        if key in blocked:
+            for dr, dc in dirs:
+                fr, fc = enemy["r"] + dr, enemy["c"] + dc
+                fkey = (fr, fc)
+                if (
+                    0 <= fr < ROWS
+                    and 0 <= fc < COLS
+                    and grid[fr][fc] == 0
+                    and fkey not in times
+                    and fkey not in blocked
+                ):
+                    return (fr, fc, False, False)
+        return stay
+
+    if enemy["state"] == "BREAK_LOOP":
+        enemy["state_timer"] = 0
+    for dr, dc in dirs:
+        fr, fc = enemy["r"] + dr, enemy["c"] + dc
+        fkey = (fr, fc)
+        if (
+            0 <= fr < ROWS
+            and 0 <= fc < COLS
+            and grid[fr][fc] == 0
+            and fkey not in times
+            and fkey not in blocked
+        ):
+            return (fr, fc, False, False)
+    return stay
+
+
+def simulate_headless_scenario(spec: ScenarioSpec) -> Dict[str, Any]:
+    """Menjalankan satu skenario Bot vs Bot secara deterministik dan mengembalikan metrik lengkap."""
+    rng = random.Random(spec.seed + spec.scenario_id)
+    map_info = MAPS.get(spec.map_key, MAPS["classic"])
+    grid = [row[:] for row in map_info["grid"]]
+
+    enemies: List[Dict[str, Any]] = [
+        {
+            "id": 1,
+            "algo": spec.algo_bot1.upper(),
+            "r": 1,
+            "c": 1,
+            "prev_r": 1,
+            "prev_c": 1,
+            "alive": True,
+            "history": [[1, 1]],
+            "state": "HUNT",
+            "state_timer": 0,
+            "alt_target": None,
+            "idle": 0,
+            "bomb_cooldown": 0,
+            "recent_bomb_spots": [],
+        },
+        {
+            "id": 2,
+            "algo": spec.algo_bot2.upper(),
+            "r": 11,
+            "c": 13,
+            "prev_r": 11,
+            "prev_c": 13,
+            "alive": True,
+            "history": [[11, 13]],
+            "state": "HUNT",
+            "state_timer": 0,
+            "alt_target": None,
+            "idle": 0,
+            "bomb_cooldown": 0,
+            "recent_bomb_spots": [],
+        },
+    ]
+
+    bombs: List[Dict[str, Any]] = []
+    sim_ticks = 0
+    spiral_idx = 0
+    sd_timer = 0
+
+    metrics: Dict[int, Dict[str, Any]] = {
+        1: {
+            "nodes_sum": 0,
+            "depth_sum": 0,
+            "sol_sum": 0,
+            "cost_sum": 0.0,
+            "time_sum": 0.0,
+            "calls": 0,
+            "nodes_last": 0,
+            "depth_last": 0,
+            "sol_last": 0,
+            "cost_last": 0.0,
+            "time_last": 0.0,
+        },
+        2: {
+            "nodes_sum": 0,
+            "depth_sum": 0,
+            "sol_sum": 0,
+            "cost_sum": 0.0,
+            "time_sum": 0.0,
+            "calls": 0,
+            "nodes_last": 0,
+            "depth_last": 0,
+            "sol_last": 0,
+            "cost_last": 0.0,
+            "time_last": 0.0,
+        },
+    }
+
+    while sim_ticks < MAX_AUTORUN_TICKS:
+        sim_ticks += 1
+
+        # Sudden death collapse
+        if sim_ticks >= SUDDEN_DEATH_TICKS:
+            sd_timer += 1
+            if sd_timer >= 75 and spiral_idx < len(SYMMETRIC_SPIRAL_PAIRS):
+                sd_timer = 0
+                for sr, sc in SYMMETRIC_SPIRAL_PAIRS[spiral_idx]:
+                    if grid[sr][sc] != 1:
+                        bombs = [
+                            b
+                            for b in bombs
+                            if not (b["r"] == sr and b["c"] == sc)
+                        ]
+                        grid[sr][sc] = 4
+                        for e in enemies:
+                            if e["alive"] and e["r"] == sr and e["c"] == sc:
+                                e["alive"] = False
+                spiral_idx += 1
+
+        # Update bom dan ledakan 3x3
+        for i in range(len(bombs) - 1, -1, -1):
+            b = bombs[i]
+            b["timer"] -= 1
+            if b["timer"] <= 0:
+                if grid[b["r"]][b["c"]] == 3:
+                    grid[b["r"]][b["c"]] = 0
+                br, bc = b["r"], b["c"]
+                bombs.pop(i)
+                for nr, nc in compute_blast_tiles(grid, br, bc):
+                    for e in enemies:
+                        if e["alive"] and e["r"] == nr and e["c"] == nc:
+                            e["alive"] = False
+                    if grid[nr][nc] == 2:
+                        grid[nr][nc] = 0
+                    elif grid[nr][nc] == 3:
+                        for cb in bombs:
+                            if cb["r"] == nr and cb["c"] == nc:
+                                cb["timer"] = 0
+
+        alive = [e for e in enemies if e["alive"]]
+        if len(alive) <= 1:
+            break
+
+        if sim_ticks % STEP_FRAMES == 0:
+            danger_before = [
+                [r, c] for (r, c) in compute_danger_times(grid, bombs).keys()
+            ]
+            hunts: Dict[int, Tuple[int, int]] = {}
+            reqs: List[Tuple[Dict[str, Any], List[int], bool]] = []
+
+            for e in alive:
+                if e["bomb_cooldown"] > 0:
+                    e["bomb_cooldown"] -= 1
+                e["recent_bomb_spots"] = [
+                    {**s, "ttl": s["ttl"] - 1}
+                    for s in e["recent_bomb_spots"]
+                    if s["ttl"] - 1 > 0
+                ]
+                use_hist = e["algo"] != "A_STAR_NO_HISTORY"
+                target, hunt = select_bot_target(
+                    grid, e, alive, use_hist, rng
+                )
+                hunts[e["id"]] = hunt
+                reqs.append((e, target, use_hist))
+
+            claimed = {(e["r"], e["c"]) for e in alive}
+            if rng.random() < 0.5:
+                reqs.reverse()
+
+            for e, target, use_hist in reqs:
+                if not e["alive"]:
+                    continue
+                t0 = time.perf_counter()
+                path, nodes, m_depth, s_depth, t_cost = run_search(
+                    e["algo"],
+                    grid,
+                    (e["r"], e["c"]),
+                    (target[0], target[1]),
+                    e["history"] if use_hist else [],
+                    danger_before,
+                    spec.max_depth,
+                    rng,
+                )
+                dt_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+
+                st = metrics[e["id"]]
+                st["nodes_sum"] += nodes
+                st["depth_sum"] += m_depth
+                st["sol_sum"] += s_depth
+                st["cost_sum"] += t_cost
+                st["time_sum"] += dt_ms
+                st["calls"] += 1
+                st["nodes_last"] = nodes
+                st["depth_last"] = m_depth
+                st["sol_last"] = s_depth
+                st["cost_last"] = round(t_cost, 2)
+                st["time_last"] = dt_ms
+
+                claimed.discard((e["r"], e["c"]))
+                times = compute_danger_times(grid, bombs)
+                nr, nc, place_b, wait_b = decide_bot_action(
+                    grid,
+                    bombs,
+                    sim_ticks,
+                    e,
+                    path,
+                    hunts[e["id"]],
+                    times,
+                    claimed,
+                    rng,
+                )
+
+                if place_b:
+                    phase = get_phase_config(sim_ticks)
+                    own_c = sum(1 for b in bombs if b["owner_id"] == e["id"])
+                    if (
+                        own_c < phase["max_bombs"]
+                        and grid[e["r"]][e["c"]] == 0
+                        and not any(
+                            b["r"] == e["r"] and b["c"] == e["c"]
+                            for b in bombs
+                        )
+                    ):
+                        bombs.append(
+                            {
+                                "r": e["r"],
+                                "c": e["c"],
+                                "timer": phase["fuse"],
+                                "owner_id": e["id"],
+                            }
+                        )
+                        grid[e["r"]][e["c"]] = 3
+                        e["recent_bomb_spots"].append(
+                            {"r": e["r"], "c": e["c"], "ttl": 12}
+                        )
+                        e["bomb_cooldown"] = 2
+
+                moved = nr != e["r"] or nc != e["c"]
+                e["prev_r"], e["prev_c"] = e["r"], e["c"]
+                e["r"], e["c"] = nr, nc
+                claimed.add((nr, nc))
+
+                if moved:
+                    e["idle"] = 0
+                    e["history"].append([nr, nc])
+                    if len(e["history"]) > 22:
+                        e["history"].pop(0)
+                elif not wait_b:
+                    e["idle"] += 1
+
+    alive = [e for e in enemies if e["alive"]]
+    if len(alive) == 1:
+        winner = "Bot 1" if alive[0]["id"] == 1 else "Bot 2"
+        winner_algo = alive[0]["algo"]
+        winner_algo_label = ALGO_LABELS.get(winner_algo, winner_algo)
+    else:
+        winner = "Seri"
+        winner_algo = "SERI"
+        winner_algo_label = "Seri"
+
+    m1, m2 = metrics[1], metrics[2]
+    c1 = max(1, m1["calls"])
+    c2 = max(1, m2["calls"])
+    depth_label = (
+        f"Depth {spec.max_depth}" if spec.max_depth > 0 else "Tak Terbatas (0)"
+    )
+
+    return {
+        "scenario_id": spec.scenario_id,
+        "map_key": spec.map_key,
+        "map_name": map_info["name"],
+        "mode": "Bot Vs Bot",
+        "algo_bot1": spec.algo_bot1.upper(),
+        "algo_bot1_label": ALGO_LABELS.get(spec.algo_bot1.upper(), spec.algo_bot1),
+        "algo_bot2": spec.algo_bot2.upper(),
+        "algo_bot2_label": ALGO_LABELS.get(spec.algo_bot2.upper(), spec.algo_bot2),
+        "max_depth_limit": spec.max_depth,
+        "max_depth_label": depth_label,
+        "winner": winner,
+        "winner_algorithm": winner_algo,
+        "winner_algorithm_label": winner_algo_label,
+        "end_phase": get_phase_config(sim_ticks)["name"],
+        "total_ticks": sim_ticks,
+        "duration_sec": round(sim_ticks / 60.0, 2),
+        "search_calls_bot1": m1["calls"],
+        "search_calls_bot2": m2["calls"],
+        "bot1_nodes_last": m1["nodes_last"],
+        "bot1_nodes_avg": round(m1["nodes_sum"] / c1, 1),
+        "bot1_max_depth_last": m1["depth_last"],
+        "bot1_max_depth_avg": round(m1["depth_sum"] / c1, 1),
+        "bot1_solution_depth_last": m1["sol_last"],
+        "bot1_solution_depth_avg": round(m1["sol_sum"] / c1, 1),
+        "bot1_total_cost_last": m1["cost_last"],
+        "bot1_total_cost_avg": round(m1["cost_sum"] / c1, 2),
+        "bot1_exec_time_ms_last": m1["time_last"],
+        "bot1_exec_time_ms_avg": round(m1["time_sum"] / c1, 3),
+        "bot1_end_status": enemies[0]["state"],
+        "bot2_nodes_last": m2["nodes_last"],
+        "bot2_nodes_avg": round(m2["nodes_sum"] / c2, 1),
+        "bot2_max_depth_last": m2["depth_last"],
+        "bot2_max_depth_avg": round(m2["depth_sum"] / c2, 1),
+        "bot2_solution_depth_last": m2["sol_last"],
+        "bot2_solution_depth_avg": round(m2["sol_sum"] / c2, 1),
+        "bot2_total_cost_last": m2["cost_last"],
+        "bot2_total_cost_avg": round(m2["cost_sum"] / c2, 2),
+        "bot2_exec_time_ms_last": m2["time_last"],
+        "bot2_exec_time_ms_avg": round(m2["time_sum"] / c2, 3),
+        "bot2_end_status": enemies[1]["state"],
+    }
+
+
+def build_autorun_csv(results: List[Dict[str, Any]]) -> str:
+    """Menyusun output CSV tabular siap analisis dari daftar hasil skenario Auto Run."""
+    fieldnames = [
+        "scenario_id",
+        "map_key",
+        "map_name",
+        "mode",
+        "algo_bot1",
+        "algo_bot1_label",
+        "algo_bot2",
+        "algo_bot2_label",
+        "max_depth_limit",
+        "max_depth_label",
+        "winner",
+        "winner_algorithm",
+        "winner_algorithm_label",
+        "end_phase",
+        "total_ticks",
+        "duration_sec",
+        "search_calls_bot1",
+        "search_calls_bot2",
+        "bot1_nodes_last",
+        "bot1_nodes_avg",
+        "bot1_max_depth_last",
+        "bot1_max_depth_avg",
+        "bot1_solution_depth_last",
+        "bot1_solution_depth_avg",
+        "bot1_total_cost_last",
+        "bot1_total_cost_avg",
+        "bot1_exec_time_ms_last",
+        "bot1_exec_time_ms_avg",
+        "bot1_end_status",
+        "bot2_nodes_last",
+        "bot2_nodes_avg",
+        "bot2_max_depth_last",
+        "bot2_max_depth_avg",
+        "bot2_solution_depth_last",
+        "bot2_solution_depth_avg",
+        "bot2_total_cost_last",
+        "bot2_total_cost_avg",
+        "bot2_exec_time_ms_last",
+        "bot2_exec_time_ms_avg",
+        "bot2_end_status",
+    ]
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=fieldnames, extrasaction="ignore")
+    writer.writeheader()
+    for row in results:
+        writer.writerow(row)
+    return "\ufeff" + buf.getvalue()
+
+
+# --------------------------------------------------------------------------
+# 5. FASTAPI REST ENDPOINTS
 # --------------------------------------------------------------------------
 @app.post("/api/find-paths-multi")
 def find_paths_multi(req: MultiPathRequest):
@@ -288,7 +1194,7 @@ def find_paths_multi(req: MultiPathRequest):
         target_tuple = (enemy_info.target[0], enemy_info.target[1])
 
         t_start = time.perf_counter()
-        path, nodes, max_depth, solution_depth = run_search(
+        path, nodes, max_depth, solution_depth, total_cost = run_search(
             enemy_info.algorithm,
             req.grid,
             start_tuple,
@@ -313,6 +1219,7 @@ def find_paths_multi(req: MultiPathRequest):
                 "nodes_explored": nodes,
                 "max_depth": max_depth,
                 "solution_depth": solution_depth,
+                "total_cost": total_cost,
                 "exec_time_ms": exec_time,
             }
         )
@@ -320,8 +1227,26 @@ def find_paths_multi(req: MultiPathRequest):
     return {"status": "success", "results": results}
 
 
+@app.post("/api/auto-run-batch")
+def run_autorun_batch(req: AutoRunBatchRequest):
+    batch_results = [simulate_headless_scenario(spec) for spec in req.scenarios]
+    return {"status": "success", "results": batch_results}
+
+
+@app.post("/api/auto-run-csv")
+def export_autorun_csv(req: AutoRunCsvRequest):
+    csv_content = build_autorun_csv(req.results)
+    return Response(
+        content=csv_content.encode("utf-8"),
+        media_type="text/csv; charset=utf-8",
+        headers={
+            "Content-Disposition": 'attachment; filename="bomberman_autorun_semua_skenario.csv"'
+        },
+    )
+
+
 # --------------------------------------------------------------------------
-# 4. FRONTEND
+# 6. FRONTEND
 # --------------------------------------------------------------------------
 @app.get("/", response_class=HTMLResponse)
 def get_frontend():
@@ -385,7 +1310,7 @@ def get_frontend():
             }
 
             /* =========================================================
-               3-SCREEN SETUP & MENU UI FLOW
+               UI SCREENS (MENU -> SETUP -> CONFIRM -> AUTO RUN)
             ========================================================= */
             #ui-flow {
                 position: fixed;
@@ -476,6 +1401,28 @@ def get_frontend():
                 background-color: var(--cream);
             }
 
+            .btn-teal {
+                background-color: var(--bot-a);
+                color: var(--forest);
+                border-color: var(--cream);
+                box-shadow: 0 6px 0 rgba(0, 0, 0, 0.55);
+            }
+
+            .btn-teal:hover {
+                background-color: #6ee7dc;
+            }
+
+            .btn-danger {
+                background-color: var(--danger);
+                color: var(--cream);
+                border-color: var(--cream);
+                box-shadow: 0 6px 0 rgba(0, 0, 0, 0.55);
+            }
+
+            .btn-danger:hover {
+                background-color: #f4755e;
+            }
+
             .pill-badge {
                 display: inline-flex;
                 align-items: center;
@@ -491,7 +1438,7 @@ def get_frontend():
             #screen-menu {
                 justify-content: center;
                 align-items: center;
-                gap: clamp(24px, 4.5vh, 46px);
+                gap: clamp(22px, 4vh, 42px);
                 text-align: center;
             }
 
@@ -530,14 +1477,14 @@ def get_frontend():
             .menu-actions {
                 display: flex;
                 flex-direction: column;
-                gap: clamp(14px, 2.5vh, 24px);
-                width: min(380px, 86vw);
+                gap: clamp(12px, 2.2vh, 20px);
+                width: min(410px, 88vw);
             }
 
             .menu-btn {
                 width: 100%;
-                padding: clamp(14px, 2.3vh, 22px) 24px;
-                font-size: clamp(1.2rem, 2.6vw, 1.75rem);
+                padding: clamp(13px, 2.1vh, 20px) 24px;
+                font-size: clamp(1.15rem, 2.4vw, 1.65rem);
             }
 
             /* --- LAYAR 2: PILIH MAP & SETTINGS --- */
@@ -1126,6 +2073,267 @@ def get_frontend():
             }
 
             /* =========================================================
+               LAYAR 4: AUTO RUN SEMUA SKENARIO (KHUSUS FITUR AUTO RUN)
+            ========================================================= */
+            #screen-autorun {
+                overflow-y: auto;
+                user-select: text;
+            }
+
+            .autorun-container {
+                width: 100%;
+                max-width: 1360px;
+                margin: 0 auto;
+                display: flex;
+                flex-direction: column;
+                gap: 14px;
+                padding-bottom: 24px;
+            }
+
+            .autorun-topbar {
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                gap: 12px;
+                flex-wrap: wrap;
+                background-color: var(--sand);
+                color: var(--forest);
+                border: 3px solid var(--cream);
+                border-radius: 20px;
+                padding: 12px 18px;
+                box-shadow: 0 6px 0 rgba(0, 0, 0, 0.45);
+            }
+
+            .autorun-title-group {
+                display: flex;
+                flex-direction: column;
+                gap: 3px;
+            }
+
+            .autorun-title-group h2 {
+                margin: 0;
+                font-family: var(--font-display);
+                font-size: clamp(1.25rem, 2.3vw, 1.85rem);
+                font-weight: 700;
+                color: var(--forest);
+            }
+
+            .autorun-title-group p {
+                margin: 0;
+                font-size: 12.5px;
+                font-weight: 600;
+                color: rgba(9, 37, 28, 0.78);
+            }
+
+            .autorun-controls {
+                display: flex;
+                align-items: center;
+                gap: 10px;
+                flex-wrap: wrap;
+            }
+
+            .autorun-preset-wrap {
+                min-width: 260px;
+            }
+
+            .autorun-btn {
+                padding: 10px 18px;
+                font-size: 0.95rem;
+            }
+
+            .autorun-progress-card {
+                background-color: var(--cream);
+                color: var(--forest);
+                border: 3px solid var(--sand);
+                border-radius: 18px;
+                padding: 12px 18px;
+                display: flex;
+                flex-direction: column;
+                gap: 8px;
+                box-shadow: 0 5px 0 rgba(0, 0, 0, 0.4);
+            }
+
+            .autorun-progress-head {
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                gap: 10px;
+                flex-wrap: wrap;
+                font-family: var(--font-display);
+                font-weight: 700;
+                font-size: 14px;
+            }
+
+            .autorun-progress-track {
+                width: 100%;
+                height: 14px;
+                background-color: var(--forest);
+                border-radius: 999px;
+                overflow: hidden;
+                border: 2px solid var(--forest);
+            }
+
+            .autorun-progress-fill {
+                width: 0%;
+                height: 100%;
+                background: linear-gradient(90deg, var(--amber), var(--bot-a));
+                transition: width 0.2s ease;
+            }
+
+            .autorun-kpi-grid {
+                display: grid;
+                grid-template-columns: repeat(4, minmax(0, 1fr));
+                gap: 12px;
+            }
+
+            .autorun-kpi-card {
+                background-color: var(--cream);
+                color: var(--forest);
+                border: 3px solid var(--sand);
+                border-radius: 16px;
+                padding: 10px 14px;
+                box-shadow: 0 4px 0 rgba(0, 0, 0, 0.35);
+            }
+
+            .autorun-kpi-card small {
+                display: block;
+                font-size: 11px;
+                font-weight: 800;
+                text-transform: uppercase;
+                color: rgba(9, 37, 28, 0.68);
+            }
+
+            .autorun-kpi-card strong {
+                display: block;
+                margin-top: 3px;
+                font-family: var(--font-display);
+                font-size: clamp(1.05rem, 1.8vw, 1.35rem);
+                color: var(--amber);
+            }
+
+            .autorun-section-card {
+                background-color: var(--cream);
+                color: var(--forest);
+                border: 3px solid var(--sand);
+                border-radius: 18px;
+                padding: 12px 16px;
+                box-shadow: 0 5px 0 rgba(0, 0, 0, 0.4);
+                display: flex;
+                flex-direction: column;
+                gap: 10px;
+            }
+
+            .autorun-section-head {
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                gap: 10px;
+                flex-wrap: wrap;
+                border-bottom: 2px solid var(--forest);
+                padding-bottom: 6px;
+            }
+
+            .autorun-section-head h3 {
+                margin: 0;
+                font-family: var(--font-display);
+                font-size: 16.5px;
+                color: var(--forest);
+            }
+
+            .autorun-filters {
+                display: flex;
+                align-items: center;
+                gap: 8px;
+                flex-wrap: wrap;
+            }
+
+            .autorun-filter-select {
+                background-color: var(--sand);
+                color: var(--forest);
+                border: 2px solid var(--forest);
+                border-radius: 999px;
+                padding: 4px 12px;
+                font-family: var(--font-ui);
+                font-weight: 700;
+                font-size: 12px;
+                cursor: pointer;
+            }
+
+            .autorun-table-scroll {
+                width: 100%;
+                overflow-x: auto;
+                max-height: 410px;
+                overflow-y: auto;
+                border: 2px solid var(--forest);
+                border-radius: 12px;
+                background-color: #ffffff;
+            }
+
+            .autorun-table {
+                width: 100%;
+                border-collapse: collapse;
+                font-size: 12px;
+                white-space: nowrap;
+            }
+
+            .autorun-table th {
+                position: sticky;
+                top: 0;
+                z-index: 2;
+                background-color: var(--forest);
+                color: var(--cream);
+                font-family: var(--font-display);
+                font-weight: 700;
+                padding: 8px 8px;
+                text-align: left;
+                border-bottom: 2px solid var(--amber);
+            }
+
+            .autorun-table td {
+                padding: 6px 8px;
+                border-bottom: 1px solid rgba(9, 37, 28, 0.14);
+                font-family: var(--font-mono);
+                font-variant-numeric: tabular-nums;
+                color: var(--forest);
+            }
+
+            .autorun-table td.text-col {
+                font-family: var(--font-ui);
+                font-weight: 700;
+            }
+
+            .autorun-table tr:nth-child(even) td {
+                background-color: rgba(243, 210, 175, 0.25);
+            }
+
+            .winner-pill {
+                display: inline-block;
+                padding: 2px 8px;
+                border-radius: 999px;
+                font-family: var(--font-display);
+                font-weight: 700;
+                font-size: 11px;
+            }
+
+            .winner-b1 {
+                background-color: rgba(79, 209, 197, 0.3);
+                border: 1.5px solid #0d9488;
+                color: #09251C;
+            }
+
+            .winner-b2 {
+                background-color: rgba(246, 173, 85, 0.35);
+                border: 1.5px solid var(--amber);
+                color: #09251C;
+            }
+
+            .winner-draw {
+                background-color: rgba(239, 98, 72, 0.22);
+                border: 1.5px solid var(--danger);
+                color: #7f1d1d;
+            }
+
+            /* =========================================================
                ARENA SCREEN (GAMEPLAY VIEW)
             ========================================================= */
             #arena-wrapper {
@@ -1555,6 +2763,10 @@ def get_frontend():
                     width: clamp(44px, 8vh, 66px);
                     height: clamp(44px, 8vh, 66px);
                 }
+
+                .autorun-kpi-grid {
+                    grid-template-columns: repeat(2, minmax(0, 1fr));
+                }
             }
 
             @media (max-width: 520px) {
@@ -1582,7 +2794,7 @@ def get_frontend():
     </head>
     <body>
         <!-- =========================================================
-             3-SCREEN UI FLOW (MENU -> PILIH MAP & SETTINGS -> PILIHAN KAMU)
+             UI FLOW (MENU -> SETUP -> CONFIRM -> AUTO RUN)
         ========================================================= -->
         <div id="ui-flow">
             <!-- LAYAR 1: MAIN MENU -->
@@ -1598,6 +2810,9 @@ def get_frontend():
                     </button>
                     <button type="button" class="btn-arcade btn-sand menu-btn" onclick="selectUIMode('BvB')">
                         Bot Vs Bot
+                    </button>
+                    <button type="button" id="menuAutoRunBtn" class="btn-arcade btn-teal menu-btn" onclick="openAndStartAutoRun()">
+                        Auto Run (Semua Skenario)
                     </button>
                 </div>
             </main>
@@ -1649,7 +2864,8 @@ def get_frontend():
                                 <label for="ui-algo-single" class="control-pill-label">Pilih Algoritma Bot</label>
                                 <div class="select-wrap">
                                     <select id="ui-algo-single" class="arcade-select" onchange="syncSetupState()">
-                                        <option value="A_STAR" selected>A* Search Algorithm</option>
+                                        <option value="A_STAR" selected>A* (Dengan History Penalty)</option>
+                                        <option value="A_STAR_NO_HISTORY">A* (Tanpa History Penalty)</option>
                                         <option value="DIJKSTRA">Dijkstra Algorithm</option>
                                         <option value="UCS">Uniform Cost (UCS)</option>
                                         <option value="GBFS">Greedy Best-First (GBFS)</option>
@@ -1664,7 +2880,8 @@ def get_frontend():
                                         <label for="ui-algo-bot1" class="control-pill-label">Algoritma Bot 1</label>
                                         <div class="select-wrap">
                                             <select id="ui-algo-bot1" class="arcade-select" onchange="syncSetupState()">
-                                                <option value="A_STAR" selected>A* Search Algorithm</option>
+                                                <option value="A_STAR" selected>A* (Dengan History Penalty)</option>
+                                                <option value="A_STAR_NO_HISTORY">A* (Tanpa History Penalty)</option>
                                                 <option value="DIJKSTRA">Dijkstra Algorithm</option>
                                                 <option value="UCS">Uniform Cost (UCS)</option>
                                                 <option value="GBFS">Greedy Best-First (GBFS)</option>
@@ -1676,8 +2893,9 @@ def get_frontend():
                                         <label for="ui-algo-bot2" class="control-pill-label">Algoritma Bot 2</label>
                                         <div class="select-wrap">
                                             <select id="ui-algo-bot2" class="arcade-select" onchange="syncSetupState()">
-                                                <option value="A_STAR">A* Search Algorithm</option>
-                                                <option value="DIJKSTRA" selected>Dijkstra Algorithm</option>
+                                                <option value="A_STAR">A* (Dengan History Penalty)</option>
+                                                <option value="A_STAR_NO_HISTORY" selected>A* (Tanpa History Penalty)</option>
+                                                <option value="DIJKSTRA">Dijkstra Algorithm</option>
                                                 <option value="UCS">Uniform Cost (UCS)</option>
                                                 <option value="GBFS">Greedy Best-First (GBFS)</option>
                                                 <option value="BFS">Breadth-First (BFS)</option>
@@ -1759,6 +2977,167 @@ def get_frontend():
                     </div>
                 </div>
             </section>
+
+            <!-- LAYAR 4: AUTO RUN SEMUA SKENARIO & EKSPOR CSV (KHUSUS FITUR AUTO RUN) -->
+            <section id="screen-autorun" class="screen" aria-label="Auto Run Semua Skenario">
+                <div class="autorun-container">
+                    <div class="autorun-topbar">
+                        <div class="autorun-title-group">
+                            <h2>AUTO RUN — EVALUASI SEMUA SKENARIO</h2>
+                            <p>Simulasi otomatis seluruh kombinasi Peta, Pasangan Algoritma AI, dan Tingkat Depth</p>
+                        </div>
+
+                        <div class="autorun-controls">
+                            <div class="select-wrap autorun-preset-wrap">
+                                <select id="autorun-preset" class="arcade-select">
+                                    <option value="all_full" selected>Semua Skenario Lengkap (360 Skenario: 3 Peta × 15 Pasangan × 8 Depth)</option>
+                                    <option value="all_astar_focus">Fokus Varian A* vs Semua Algoritma (216 Skenario)</option>
+                                    <option value="all_default_depth">Semua Peta × Semua Pasangan (Depth 12 — 45 Skenario)</option>
+                                </select>
+                            </div>
+
+                            <button type="button" id="startAutoRunBtn" class="btn-arcade btn-primary autorun-btn" onclick="startAutoRunSuite()">
+                                Jalankan Auto Run
+                            </button>
+
+                            <button type="button" id="stopAutoRunBtn" class="btn-arcade btn-danger autorun-btn" style="display: none;" onclick="stopAutoRunSuite()">
+                                Hentikan
+                            </button>
+
+                            <!-- Tombol Unduh CSV khusus fitur Auto Run, muncul setelah Auto Run selesai -->
+                            <button type="button" id="downloadAutoRunCsvBtn" class="btn-arcade btn-teal autorun-btn" style="display: none;" onclick="downloadAutoRunCSV()">
+                                Unduh CSV
+                            </button>
+
+                            <button type="button" class="btn-arcade btn-sand autorun-btn" onclick="exitAutoRunToMenu()">
+                                Menu Utama
+                            </button>
+                        </div>
+                    </div>
+
+                    <!-- Progress Bar Eksekusi Auto Run -->
+                    <div class="autorun-progress-card">
+                        <div class="autorun-progress-head">
+                            <span id="autorunStatusLabel">Siap menjalankan seluruh skenario...</span>
+                            <span id="autorunCounterLabel" class="metric-value">0 / 360 Skenario (0%)</span>
+                        </div>
+                        <div class="autorun-progress-track">
+                            <div id="autorunProgressFill" class="autorun-progress-fill"></div>
+                        </div>
+                    </div>
+
+                    <!-- Rincian Hasil Auto Run (Muncul setelah Auto Run selesai) -->
+                    <div id="autorunResultsSection" style="display: none; flex-direction: column; gap: 14px;">
+                        <div class="autorun-kpi-grid">
+                            <div class="autorun-kpi-card">
+                                <small>Total Skenario Selesai</small>
+                                <strong id="kpiTotalScenarios">0</strong>
+                            </div>
+                            <div class="autorun-kpi-card">
+                                <small>Algoritma Win Rate Tertinggi</small>
+                                <strong id="kpiTopAlgorithm">-</strong>
+                            </div>
+                            <div class="autorun-kpi-card">
+                                <small>Rata-rata Tick / Ronde</small>
+                                <strong id="kpiAvgTicks">0</strong>
+                            </div>
+                            <div class="autorun-kpi-card">
+                                <small>Total Waktu Batch</small>
+                                <strong id="kpiElapsedBatch">0.0 s</strong>
+                            </div>
+                        </div>
+
+                        <!-- Rekapitulasi Performa per Algoritma -->
+                        <div class="autorun-section-card">
+                            <div class="autorun-section-head">
+                                <h3>Rekapitulasi Performa per Algoritma (Seluruh Skenario)</h3>
+                            </div>
+                            <div class="autorun-table-scroll" style="max-height: 250px;">
+                                <table class="autorun-table">
+                                    <thead>
+                                        <tr>
+                                            <th>Algoritma</th>
+                                            <th>Tanding</th>
+                                            <th>Menang (Wins)</th>
+                                            <th>Kalah</th>
+                                            <th>Seri</th>
+                                            <th>Win Rate (%)</th>
+                                            <th>Rata-rata Dikunjungi</th>
+                                            <th>Rata-rata Depth Maks.</th>
+                                            <th>Rata-rata Depth Solusi</th>
+                                            <th>Rata-rata Cost Jalur</th>
+                                            <th>Rata-rata Waktu (ms)</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody id="autorunAlgoSummaryBody"></tbody>
+                                </table>
+                            </div>
+                        </div>
+
+                        <!-- Rincian Lengkap Semua Skenario -->
+                        <div class="autorun-section-card">
+                            <div class="autorun-section-head">
+                                <h3>Rincian Hasil Setiap Skenario (<span id="autorunFilteredCount">0</span> baris)</h3>
+                                <div class="autorun-filters">
+                                    <select id="filterAutorunMap" class="autorun-filter-select" onchange="renderAutoRunScenarioRows()">
+                                        <option value="ALL">Semua Peta</option>
+                                        <option value="classic">Peta: Klasik</option>
+                                        <option value="corridor">Peta: Koridor</option>
+                                        <option value="open">Peta: Terbuka</option>
+                                    </select>
+                                    <select id="filterAutorunAlgo" class="autorun-filter-select" onchange="renderAutoRunScenarioRows()">
+                                        <option value="ALL">Semua Algoritma</option>
+                                        <option value="A_STAR">A* (Dengan History Penalty)</option>
+                                        <option value="A_STAR_NO_HISTORY">A* (Tanpa History Penalty)</option>
+                                        <option value="DIJKSTRA">Dijkstra Algorithm</option>
+                                        <option value="UCS">Uniform Cost (UCS)</option>
+                                        <option value="GBFS">Greedy Best-First (GBFS)</option>
+                                        <option value="BFS">Breadth-First (BFS)</option>
+                                    </select>
+                                    <select id="filterAutorunDepth" class="autorun-filter-select" onchange="renderAutoRunScenarioRows()">
+                                        <option value="ALL">Semua Depth</option>
+                                        <option value="2">Depth 2</option>
+                                        <option value="4">Depth 4</option>
+                                        <option value="6">Depth 6</option>
+                                        <option value="8">Depth 8</option>
+                                        <option value="12">Depth 12</option>
+                                        <option value="16">Depth 16</option>
+                                        <option value="20">Depth 20</option>
+                                        <option value="0">Tak Terbatas (0)</option>
+                                    </select>
+                                </div>
+                            </div>
+                            <div class="autorun-table-scroll">
+                                <table class="autorun-table">
+                                    <thead>
+                                        <tr>
+                                            <th>No</th>
+                                            <th>Peta</th>
+                                            <th>Bot 1</th>
+                                            <th>Bot 2</th>
+                                            <th>Batas Depth</th>
+                                            <th>Pemenang</th>
+                                            <th>Fase Akhir</th>
+                                            <th>Tick (Durasi)</th>
+                                            <th>B1 Dikunjungi</th>
+                                            <th>B2 Dikunjungi</th>
+                                            <th>B1 Depth Maks</th>
+                                            <th>B2 Depth Maks</th>
+                                            <th>B1 Depth Solusi</th>
+                                            <th>B2 Depth Solusi</th>
+                                            <th>B1 Cost Jalur</th>
+                                            <th>B2 Cost Jalur</th>
+                                            <th>B1 Waktu (ms)</th>
+                                            <th>B2 Waktu (ms)</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody id="autorunScenarioTableBody"></tbody>
+                                </table>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </section>
         </div>
 
         <!-- =========================================================
@@ -1800,7 +3179,7 @@ def get_frontend():
                                 <small id="summaryEntity2Role">Bot · VECTRA</small>
                                 <div class="mini-char-row">
                                     <span class="mini-char-icon" id="summaryEntity2Icon"></span>
-                                    <b id="summaryEntity2Sub">A* Search Algorithm</b>
+                                    <b id="summaryEntity2Sub">A* (Dengan History Penalty)</b>
                                 </div>
                             </div>
                         </div>
@@ -1840,7 +3219,7 @@ def get_frontend():
                             <span>Peta: <b id="mapNameAnalysis">Klasik</b></span>
                             <span id="winSummary" class="metric-value">B1: 0 | B2: 0 | Seri: 0</span>
                         </div>
-                        <p class="rules-note">Jangkauan ledakan tetap kotak 3x3 (9 ubin). Max depth: ekspansi terdalam; solution depth: panjang langkah solusi.</p>
+                        <p class="rules-note">Jangkauan ledakan tetap kotak 3x3 (9 ubin). Max depth: ekspansi terdalam; solution depth: panjang langkah solusi; cost jalur: total bobot biaya g(n).</p>
                         <table class="stats-table">
                             <thead>
                                 <tr>
@@ -1850,12 +3229,13 @@ def get_frontend():
                                 </tr>
                             </thead>
                             <tbody>
-                                <tr><td>Algoritma</td><td id="algoNameA">A*</td><td class="bot-b-column" id="algoNameB">Dijkstra</td></tr>
+                                <tr><td>Algoritma</td><td id="algoNameA">A* (History)</td><td class="bot-b-column" id="algoNameB">A* (No History)</td></tr>
                                 <tr><td>Batas Depth</td><td id="limitDepthA">12</td><td class="bot-b-column" id="limitDepthB">12</td></tr>
                                 <tr><td>Wins</td><td id="winsA">0</td><td class="bot-b-column" id="winsB">0</td></tr>
                                 <tr><td>Dikunjungi (rata-rata)</td><td><span id="nodesA">0</span> (<span id="avgNodesA">0</span>)</td><td class="bot-b-column"><span id="nodesB">0</span> (<span id="avgNodesB">0</span>)</td></tr>
                                 <tr><td>Depth maks. (rata-rata)</td><td><span id="depthA">0</span> (<span id="avgDepthA">0</span>)</td><td class="bot-b-column"><span id="depthB">0</span> (<span id="avgDepthB">0</span>)</td></tr>
                                 <tr><td>Depth solusi (rata-rata)</td><td><span id="solutionA">0</span> (<span id="avgSolutionA">0</span>)</td><td class="bot-b-column"><span id="solutionB">0</span> (<span id="avgSolutionB">0</span>)</td></tr>
+                                <tr><td>Cost jalur (rata-rata)</td><td><span id="costA">0</span> (<span id="avgCostA">0</span>)</td><td class="bot-b-column"><span id="costB">0</span> (<span id="avgCostB">0</span>)</td></tr>
                                 <tr><td>Waktu (rata-rata)</td><td><span id="timeA">0 ms</span> (<span id="avgTimeA">0 ms</span>)</td><td class="bot-b-column"><span id="timeB">0 ms</span> (<span id="avgTimeB">0 ms</span>)</td></tr>
                                 <tr><td>Status</td><td id="stateA">HUNT</td><td class="bot-b-column" id="stateB">HUNT</td></tr>
                             </tbody>
@@ -1931,13 +3311,27 @@ def get_frontend():
                 charImages[c.id] = img;
             });
 
+            const ALGO_KEYS = ["A_STAR", "A_STAR_NO_HISTORY", "DIJKSTRA", "UCS", "GBFS", "BFS"];
+
             const ALGO_LABELS = {
-                "A_STAR": "A* Search Algorithm",
+                "A_STAR": "A* (Dengan History Penalty)",
+                "A_STAR_NO_HISTORY": "A* (Tanpa History Penalty)",
                 "DIJKSTRA": "Dijkstra Algorithm",
                 "UCS": "Uniform Cost (UCS)",
                 "GBFS": "Greedy Best-First (GBFS)",
                 "BFS": "Breadth-First (BFS)"
             };
+
+            const ALGO_SHORT_LABELS = {
+                "A_STAR": "A* (History)",
+                "A_STAR_NO_HISTORY": "A* (No History)",
+                "DIJKSTRA": "Dijkstra",
+                "UCS": "UCS",
+                "GBFS": "GBFS",
+                "BFS": "BFS"
+            };
+
+            const DEPTH_VALUES = [2, 4, 6, 8, 12, 16, 20, 0];
 
             const DEPTH_LABELS = {
                 "2": "Depth 2 (Sangat Dangkal)",
@@ -1957,7 +3351,7 @@ def get_frontend():
                 selectedChars: [0, 1],
                 algoSingle: "A_STAR",
                 algoBot1: "A_STAR",
-                algoBot2: "DIJKSTRA",
+                algoBot2: "A_STAR_NO_HISTORY",
                 maxDepth: 12
             };
 
@@ -2038,7 +3432,7 @@ def get_frontend():
             }
 
             /* =========================================================
-               3-SCREEN UI CONTROLLERS
+               UI SCREEN CONTROLLERS
             ========================================================= */
             function goToUIScreen(screenId) {
                 document.querySelectorAll('#ui-flow .screen').forEach(el => el.classList.remove('active'));
@@ -2178,6 +3572,302 @@ def get_frontend():
                 goToUIScreen('screen-confirm');
             }
 
+            /* =========================================================
+               AUTO RUN ENGINE (SEMUA SKENARIO & EKSPOR CSV)
+            ========================================================= */
+            let autoRunRunning = false;
+            let autoRunAbort = false;
+            let autoRunResults = [];
+
+            function buildAutoRunScenarioList(preset) {
+                const mapKeys = Object.keys(MAPS);
+                const pairs = [];
+                for (let i = 0; i < ALGO_KEYS.length; i++) {
+                    for (let j = i + 1; j < ALGO_KEYS.length; j++) {
+                        const a1 = ALGO_KEYS[i];
+                        const a2 = ALGO_KEYS[j];
+                        if (preset === 'all_astar_focus') {
+                            if (a1 !== 'A_STAR' && a1 !== 'A_STAR_NO_HISTORY' && a2 !== 'A_STAR' && a2 !== 'A_STAR_NO_HISTORY') {
+                                continue;
+                            }
+                        }
+                        pairs.push([a1, a2]);
+                    }
+                }
+                const depths = preset === 'all_default_depth' ? [12] : DEPTH_VALUES;
+                const scenarios = [];
+                let idCounter = 1;
+                for (const mKey of mapKeys) {
+                    for (const [a1, a2] of pairs) {
+                        for (const d of depths) {
+                            scenarios.push({
+                                scenario_id: idCounter++,
+                                map_key: mKey,
+                                algo_bot1: a1,
+                                algo_bot2: a2,
+                                max_depth: d,
+                                seed: 42
+                            });
+                        }
+                    }
+                }
+                return scenarios;
+            }
+
+            function openAndStartAutoRun() {
+                goToUIScreen('screen-autorun');
+                startAutoRunSuite();
+            }
+
+            function exitAutoRunToMenu() {
+                if (autoRunRunning) {
+                    autoRunAbort = true;
+                }
+                goToUIScreen('screen-menu');
+            }
+
+            function stopAutoRunSuite() {
+                if (autoRunRunning) {
+                    autoRunAbort = true;
+                    document.getElementById('autorunStatusLabel').innerText = 'Menghentikan setelah batch berjalan selesai...';
+                }
+            }
+
+            async function startAutoRunSuite() {
+                if (autoRunRunning) return;
+                autoRunRunning = true;
+                autoRunAbort = false;
+                autoRunResults = [];
+
+                const preset = document.getElementById('autorun-preset').value;
+                const scenarios = buildAutoRunScenarioList(preset);
+                const total = scenarios.length;
+                const batchSize = 6;
+
+                const startBtn = document.getElementById('startAutoRunBtn');
+                const stopBtn = document.getElementById('stopAutoRunBtn');
+                const csvBtn = document.getElementById('downloadAutoRunCsvBtn');
+                const resultsSec = document.getElementById('autorunResultsSection');
+                const progressFill = document.getElementById('autorunProgressFill');
+                const statusLabel = document.getElementById('autorunStatusLabel');
+                const counterLabel = document.getElementById('autorunCounterLabel');
+
+                startBtn.style.display = 'none';
+                stopBtn.style.display = 'inline-flex';
+                csvBtn.style.display = 'none';
+                resultsSec.style.display = 'none';
+                progressFill.style.width = '0%';
+                counterLabel.innerText = `0 / ${total} Skenario (0%)`;
+                statusLabel.innerText = 'Menjalankan simulasi semua skenario...';
+
+                const tBatchStart = performance.now();
+
+                try {
+                    for (let i = 0; i < total; i += batchSize) {
+                        if (autoRunAbort) break;
+
+                        const chunk = scenarios.slice(i, i + batchSize);
+                        const sample = chunk[0];
+                        const mapName = MAPS[sample.map_key]?.name || sample.map_key;
+                        statusLabel.innerText =
+                            `Menjalankan skenario #${sample.scenario_id}–#${chunk[chunk.length - 1].scenario_id}: Peta ${mapName} (${ALGO_SHORT_LABELS[sample.algo_bot1]} vs ${ALGO_SHORT_LABELS[sample.algo_bot2]})...`;
+
+                        const res = await fetch('/api/auto-run-batch', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ scenarios: chunk })
+                        });
+                        const data = await res.json();
+                        if (data.status === 'success' && Array.isArray(data.results)) {
+                            autoRunResults.push(...data.results);
+                        }
+
+                        const done = autoRunResults.length;
+                        const pct = Math.round((done / total) * 100);
+                        progressFill.style.width = `${pct}%`;
+                        counterLabel.innerText = `${done} / ${total} Skenario (${pct}%)`;
+                    }
+                } catch (err) {
+                    console.error('Auto Run error:', err);
+                    statusLabel.innerText = 'Terjadi kesalahan saat menjalankan Auto Run.';
+                } finally {
+                    const elapsedSec = ((performance.now() - tBatchStart) / 1000).toFixed(1);
+                    autoRunRunning = false;
+                    startBtn.style.display = 'inline-flex';
+                    stopBtn.style.display = 'none';
+
+                    if (autoRunResults.length > 0) {
+                        statusLabel.innerText = autoRunAbort
+                            ? `Auto Run dihentikan (${autoRunResults.length} skenario selesai).`
+                            : `Auto Run selesai! ${autoRunResults.length} skenario berhasil dievaluasi.`;
+                        document.getElementById('kpiElapsedBatch').innerText = `${elapsedSec} s`;
+                        renderAutoRunSummary();
+                        resultsSec.style.display = 'flex';
+                        csvBtn.style.display = 'inline-flex';
+                    }
+                }
+            }
+
+            function renderAutoRunSummary() {
+                const total = autoRunResults.length;
+                if (total === 0) return;
+
+                document.getElementById('kpiTotalScenarios').innerText = `${total} Skenario`;
+                const avgTicks = (autoRunResults.reduce((acc, r) => acc + r.total_ticks, 0) / total).toFixed(0);
+                document.getElementById('kpiAvgTicks').innerText = `${avgTicks} ticks`;
+
+                const algoAgg = {};
+                ALGO_KEYS.forEach(k => {
+                    algoAgg[k] = {
+                        key: k,
+                        label: ALGO_LABELS[k],
+                        matches: 0,
+                        wins: 0,
+                        losses: 0,
+                        draws: 0,
+                        nodesSum: 0,
+                        depthSum: 0,
+                        solSum: 0,
+                        costSum: 0,
+                        timeSum: 0
+                    };
+                });
+
+                for (const r of autoRunResults) {
+                    const b1 = algoAgg[r.algo_bot1];
+                    const b2 = algoAgg[r.algo_bot2];
+                    if (b1) {
+                        b1.matches++;
+                        b1.nodesSum += r.bot1_nodes_avg;
+                        b1.depthSum += r.bot1_max_depth_avg;
+                        b1.solSum += r.bot1_solution_depth_avg;
+                        b1.costSum += r.bot1_total_cost_avg;
+                        b1.timeSum += r.bot1_exec_time_ms_avg;
+                        if (r.winner === 'Bot 1') b1.wins++;
+                        else if (r.winner === 'Bot 2') b1.losses++;
+                        else b1.draws++;
+                    }
+                    if (b2) {
+                        b2.matches++;
+                        b2.nodesSum += r.bot2_nodes_avg;
+                        b2.depthSum += r.bot2_max_depth_avg;
+                        b2.solSum += r.bot2_solution_depth_avg;
+                        b2.costSum += r.bot2_total_cost_avg;
+                        b2.timeSum += r.bot2_exec_time_ms_avg;
+                        if (r.winner === 'Bot 2') b2.wins++;
+                        else if (r.winner === 'Bot 1') b2.losses++;
+                        else b2.draws++;
+                    }
+                }
+
+                const ranked = Object.values(algoAgg)
+                    .filter(a => a.matches > 0)
+                    .map(a => ({
+                        ...a,
+                        winRate: (a.wins / a.matches) * 100
+                    }))
+                    .sort((a, b) => b.winRate - a.winRate || b.wins - a.wins);
+
+                if (ranked.length > 0) {
+                    document.getElementById('kpiTopAlgorithm').innerText =
+                        `${ALGO_SHORT_LABELS[ranked[0].key]} (${ranked[0].winRate.toFixed(1)}%)`;
+                }
+
+                document.getElementById('autorunAlgoSummaryBody').innerHTML = ranked.map(a => {
+                    const m = Math.max(1, a.matches);
+                    return `
+                        <tr>
+                            <td class="text-col">${a.label}</td>
+                            <td>${a.matches}</td>
+                            <td><b>${a.wins}</b></td>
+                            <td>${a.losses}</td>
+                            <td>${a.draws}</td>
+                            <td><b>${a.winRate.toFixed(1)}%</b></td>
+                            <td>${(a.nodesSum / m).toFixed(1)}</td>
+                            <td>${(a.depthSum / m).toFixed(1)}</td>
+                            <td>${(a.solSum / m).toFixed(1)}</td>
+                            <td>${(a.costSum / m).toFixed(2)}</td>
+                            <td>${(a.timeSum / m).toFixed(3)} ms</td>
+                        </tr>
+                    `;
+                }).join('');
+
+                renderAutoRunScenarioRows();
+            }
+
+            function renderAutoRunScenarioRows() {
+                const mapFilter = document.getElementById('filterAutorunMap').value;
+                const algoFilter = document.getElementById('filterAutorunAlgo').value;
+                const depthFilter = document.getElementById('filterAutorunDepth').value;
+
+                const filtered = autoRunResults.filter(r => {
+                    if (mapFilter !== 'ALL' && r.map_key !== mapFilter) return false;
+                    if (algoFilter !== 'ALL' && r.algo_bot1 !== algoFilter && r.algo_bot2 !== algoFilter) return false;
+                    if (depthFilter !== 'ALL' && String(r.max_depth_limit) !== depthFilter) return false;
+                    return true;
+                });
+
+                document.getElementById('autorunFilteredCount').innerText = filtered.length;
+                const tbody = document.getElementById('autorunScenarioTableBody');
+
+                tbody.innerHTML = filtered.map(r => {
+                    let pillClass = 'winner-draw';
+                    let pillText = 'Seri';
+                    if (r.winner === 'Bot 1') {
+                        pillClass = 'winner-b1';
+                        pillText = `B1 · ${ALGO_SHORT_LABELS[r.algo_bot1]}`;
+                    } else if (r.winner === 'Bot 2') {
+                        pillClass = 'winner-b2';
+                        pillText = `B2 · ${ALGO_SHORT_LABELS[r.algo_bot2]}`;
+                    }
+                    const depthStr = r.max_depth_limit > 0 ? r.max_depth_limit : '∞';
+                    return `
+                        <tr>
+                            <td>${r.scenario_id}</td>
+                            <td class="text-col">${r.map_name}</td>
+                            <td class="text-col">${ALGO_SHORT_LABELS[r.algo_bot1]}</td>
+                            <td class="text-col">${ALGO_SHORT_LABELS[r.algo_bot2]}</td>
+                            <td>${depthStr}</td>
+                            <td><span class="winner-pill ${pillClass}">${pillText}</span></td>
+                            <td class="text-col">${r.end_phase}</td>
+                            <td>${r.total_ticks} (${r.duration_sec}s)</td>
+                            <td>${r.bot1_nodes_last} (${r.bot1_nodes_avg})</td>
+                            <td>${r.bot2_nodes_last} (${r.bot2_nodes_avg})</td>
+                            <td>${r.bot1_max_depth_last} (${r.bot1_max_depth_avg})</td>
+                            <td>${r.bot2_max_depth_last} (${r.bot2_max_depth_avg})</td>
+                            <td>${r.bot1_solution_depth_last} (${r.bot1_solution_depth_avg})</td>
+                            <td>${r.bot2_solution_depth_last} (${r.bot2_solution_depth_avg})</td>
+                            <td>${r.bot1_total_cost_last} (${r.bot1_total_cost_avg})</td>
+                            <td>${r.bot2_total_cost_last} (${r.bot2_total_cost_avg})</td>
+                            <td>${r.bot1_exec_time_ms_last} (${r.bot1_exec_time_ms_avg})</td>
+                            <td>${r.bot2_exec_time_ms_last} (${r.bot2_exec_time_ms_avg})</td>
+                        </tr>
+                    `;
+                }).join('');
+            }
+
+            async function downloadAutoRunCSV() {
+                if (!autoRunResults || autoRunResults.length === 0) return;
+                try {
+                    const res = await fetch('/api/auto-run-csv', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ results: autoRunResults })
+                    });
+                    const blob = await res.blob();
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = 'bomberman_autorun_semua_skenario.csv';
+                    document.body.appendChild(a);
+                    a.click();
+                    a.remove();
+                    URL.revokeObjectURL(url);
+                } catch (err) {
+                    console.error('Gagal mengunduh CSV:', err);
+                }
+            }
+
             // Pasangan koordinat simetris putar 180 derajat agar kedua bot terhimpit secara adil
             function buildSymmetricSpiralPairs() {
                 const pairs = [];
@@ -2218,7 +3908,8 @@ def get_frontend():
                 wins1: 0, wins2: 0, draws: 0,
                 nodesSum1: 0, timeSum1: 0, calls1: 0,
                 nodesSum2: 0, timeSum2: 0, calls2: 0,
-                depthSum1:0, solutionSum1:0, depthSum2:0, solutionSum2:0
+                depthSum1: 0, solutionSum1: 0, costSum1: 0,
+                depthSum2: 0, solutionSum2: 0, costSum2: 0
             };
 
             function getActiveAlgoA() {
@@ -2229,13 +3920,20 @@ def get_frontend():
                 return uiState.algoBot2;
             }
 
+            function isHistoryEnabledForAlgo(algo) {
+                return (algo || 'A_STAR').toUpperCase() !== 'A_STAR_NO_HISTORY';
+            }
+
             function resetSeriesStats() {
                 seriesStats = {
                     wins1: 0, wins2: 0, draws: 0,
                     nodesSum1: 0, timeSum1: 0, calls1: 0,
                     nodesSum2: 0, timeSum2: 0, calls2: 0,
-                    depthSum1:0, solutionSum1:0, depthSum2:0, solutionSum2:0
+                    depthSum1: 0, solutionSum1: 0, costSum1: 0,
+                    depthSum2: 0, solutionSum2: 0, costSum2: 0
                 };
+                document.getElementById('costA').innerText = '0';
+                document.getElementById('costB').innerText = '0';
                 updateSeriesHUD();
             }
 
@@ -2249,15 +3947,17 @@ def get_frontend():
                 const avgT1 = seriesStats.calls1 ? (seriesStats.timeSum1 / seriesStats.calls1).toFixed(3) + " ms" : "0 ms";
                 document.getElementById('avgNodesA').innerText = avgN1;
                 document.getElementById('avgTimeA').innerText = avgT1;
-                document.getElementById('avgDepthA').innerText = seriesStats.calls1 ? (seriesStats.depthSum1/seriesStats.calls1).toFixed(1) : '0';
-                document.getElementById('avgSolutionA').innerText = seriesStats.calls1 ? (seriesStats.solutionSum1/seriesStats.calls1).toFixed(1) : '0';
+                document.getElementById('avgDepthA').innerText = seriesStats.calls1 ? (seriesStats.depthSum1 / seriesStats.calls1).toFixed(1) : '0';
+                document.getElementById('avgSolutionA').innerText = seriesStats.calls1 ? (seriesStats.solutionSum1 / seriesStats.calls1).toFixed(1) : '0';
+                document.getElementById('avgCostA').innerText = seriesStats.calls1 ? (seriesStats.costSum1 / seriesStats.calls1).toFixed(2) : '0';
 
                 const avgN2 = seriesStats.calls2 ? (seriesStats.nodesSum2 / seriesStats.calls2).toFixed(1) : "0";
                 const avgT2 = seriesStats.calls2 ? (seriesStats.timeSum2 / seriesStats.calls2).toFixed(3) + " ms" : "0 ms";
                 document.getElementById('avgNodesB').innerText = avgN2;
                 document.getElementById('avgTimeB').innerText = avgT2;
-                document.getElementById('avgDepthB').innerText = seriesStats.calls2 ? (seriesStats.depthSum2/seriesStats.calls2).toFixed(1) : '0';
-                document.getElementById('avgSolutionB').innerText = seriesStats.calls2 ? (seriesStats.solutionSum2/seriesStats.calls2).toFixed(1) : '0';
+                document.getElementById('avgDepthB').innerText = seriesStats.calls2 ? (seriesStats.depthSum2 / seriesStats.calls2).toFixed(1) : '0';
+                document.getElementById('avgSolutionB').innerText = seriesStats.calls2 ? (seriesStats.solutionSum2 / seriesStats.calls2).toFixed(1) : '0';
+                document.getElementById('avgCostB').innerText = seriesStats.calls2 ? (seriesStats.costSum2 / seriesStats.calls2).toFixed(2) : '0';
             }
 
             const OVERDRIVE_TICKS = 1200;    // 20 detik
@@ -2324,8 +4024,8 @@ def get_frontend():
 
                 document.getElementById('summaryMode').innerText = currentGameMode === 'PvB' ? 'Player vs Bot' : 'Bot vs Bot';
                 document.getElementById('summaryDepth').innerText = depthDisplay;
-                document.getElementById('algoNameA').innerText = algoA;
-                document.getElementById('algoNameB').innerText = algoB;
+                document.getElementById('algoNameA').innerText = ALGO_SHORT_LABELS[algoA] || algoA;
+                document.getElementById('algoNameB').innerText = ALGO_SHORT_LABELS[algoB] || algoB;
                 document.getElementById('limitDepthA').innerText = depthShort;
                 document.getElementById('limitDepthB').innerText = depthShort;
 
@@ -2621,7 +4321,7 @@ def get_frontend():
                 return oppPos;
             }
 
-            function pickTarget(e, aliveEnemies) {
+            function pickTarget(e, aliveEnemies, useHistory) {
                 let opponent = player;
                 if (currentGameMode === "BvB") {
                     const other = aliveEnemies.find(o => o.id !== e.id);
@@ -2641,7 +4341,8 @@ def get_frontend():
                     e.stateTimer = 0;
                 }
 
-                if (isLooping(e.history) || e.idle >= 8) {
+                const loopTriggered = useHistory ? (isLooping(e.history) || e.idle >= 8) : (e.idle >= 8);
+                if (loopTriggered) {
                     e.state = 'BREAK_LOOP';
                     e.stateTimer = 18;
                     e.altTarget = getBreakLoopTarget(e.r, e.c, hunt);
@@ -2753,8 +4454,8 @@ def get_frontend():
                 isFetching = true;
                 const algoA = getActiveAlgoA();
                 const algoB = getActiveAlgoB();
-                document.getElementById('algoNameA').innerText = algoA;
-                document.getElementById('algoNameB').innerText = algoB;
+                document.getElementById('algoNameA').innerText = ALGO_SHORT_LABELS[algoA] || algoA;
+                document.getElementById('algoNameB').innerText = ALGO_SHORT_LABELS[algoB] || algoB;
 
                 const dangerBefore = [...getDangerTimes().keys()].map(s => s.split(',').map(Number));
                 const huntTargets = {};
@@ -2765,16 +4466,18 @@ def get_frontend():
                         .map(s => ({ ...s, ttl: s.ttl - 1 }))
                         .filter(s => s.ttl > 0);
 
-                    const { target, hunt } = pickTarget(e, aliveEnemies);
+                    const botAlgo = e.id === 1 ? algoA : algoB;
+                    const useHistory = isHistoryEnabledForAlgo(botAlgo);
+                    const { target, hunt } = pickTarget(e, aliveEnemies, useHistory);
                     huntTargets[e.id] = hunt;
                     document.getElementById(e.id === 1 ? 'stateA' : 'stateB').innerText = e.state;
                     return {
                         id: e.id,
                         pos: [e.r, e.c],
                         target: target,
-                        algorithm: e.id === 1 ? algoA : algoB,
+                        algorithm: botAlgo,
                         max_depth: uiState.maxDepth,
-                        history: e.history || [],
+                        history: useHistory ? (e.history || []) : [],
                         danger: dangerBefore
                     };
                 });
@@ -2800,6 +4503,8 @@ def get_frontend():
                             const enemyObj = enemies.find(e => e.id === resItem.id);
                             if (!enemyObj || !enemyObj.alive) return;
 
+                            const costVal = Number(resItem.total_cost ?? 0);
+
                             if (enemyObj.id === 1) {
                                 document.getElementById('nodesA').innerText = resItem.nodes_explored;
                                 document.getElementById('timeA').innerText = resItem.exec_time_ms + ' ms';
@@ -2808,7 +4513,10 @@ def get_frontend():
                                 seriesStats.calls1++;
                                 document.getElementById('depthA').innerText = resItem.max_depth;
                                 document.getElementById('solutionA').innerText = resItem.solution_depth;
-                                seriesStats.depthSum1 += resItem.max_depth; seriesStats.solutionSum1 += resItem.solution_depth;
+                                document.getElementById('costA').innerText = costVal.toFixed(2);
+                                seriesStats.depthSum1 += resItem.max_depth;
+                                seriesStats.solutionSum1 += resItem.solution_depth;
+                                seriesStats.costSum1 += costVal;
                             } else {
                                 document.getElementById('nodesB').innerText = resItem.nodes_explored;
                                 document.getElementById('timeB').innerText = resItem.exec_time_ms + ' ms';
@@ -2817,7 +4525,10 @@ def get_frontend():
                                 seriesStats.calls2++;
                                 document.getElementById('depthB').innerText = resItem.max_depth;
                                 document.getElementById('solutionB').innerText = resItem.solution_depth;
-                                seriesStats.depthSum2 += resItem.max_depth; seriesStats.solutionSum2 += resItem.solution_depth;
+                                document.getElementById('costB').innerText = costVal.toFixed(2);
+                                seriesStats.depthSum2 += resItem.max_depth;
+                                seriesStats.solutionSum2 += resItem.solution_depth;
+                                seriesStats.costSum2 += costVal;
                             }
                             updateSeriesHUD();
 
@@ -3232,7 +4943,7 @@ def get_frontend():
                 }
             });
 
-            // Inisialisasi UI 3 Layar & Event Listeners Arena
+            // Inisialisasi UI & Event Listeners Arena
             validateMaps();
             drawMapPreviews();
             renderUISetupScreen();
